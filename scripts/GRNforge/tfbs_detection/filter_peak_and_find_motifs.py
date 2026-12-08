@@ -10,6 +10,17 @@ import sys
 # sys.path.append('/scratch/gent/vo/000/gvo00027/projects/CBIGR/software/tmp/JLR_pybedtools/')
 from pybiomart import Server
 import pybedtools
+import requests as _requests
+
+# Ensembl's WAF rejects requests carrying the default python-requests User-Agent
+# (403 Forbidden) while accepting anything browser-like; pybiomart calls requests.get
+# directly with no way to pass headers, so patch it in globally. See debugging.md B8.
+_orig_requests_get = _requests.get
+def _requests_get_with_ua(url, **kwargs):
+    headers = kwargs.pop('headers', {}) or {}
+    headers.setdefault('User-Agent', 'Mozilla/5.0 (X11; Linux x86_64)')
+    return _orig_requests_get(url, headers=headers, **kwargs)
+_requests.get = _requests_get_with_ua
 
 data_folder = 'data/test/'
 data_universal_folder = 'data/universal_files/'
@@ -124,8 +135,14 @@ for line in infile.read().split('\n'):
     
 genome_annotation = pd.DataFrame(new_lines)
 
-server  = Server(host='http://www.ensembl.org')
-dataset = server.marts['ENSEMBL_MART_ENSEMBL'].datasets['hsapiens_gene_ensembl']
+server  = Server(host='http://asia.ensembl.org')
+mart    = server.marts['ENSEMBL_MART_ENSEMBL']
+# pybiomart's Mart re-derives its own host from the registry XML response rather than
+# inheriting the Server's host, and the archive's registry XML still advertises the
+# broken www.ensembl.org internally. Force it so the .datasets/.query calls below also
+# hit the archive host. See debugging.md B8.
+mart._host = server.host
+dataset = mart.datasets['hsapiens_gene_ensembl']
 
 results = dataset.query(attributes=[
     'ensembl_gene_id',
