@@ -14,17 +14,16 @@ from sklearn.model_selection import train_test_split
 from datetime import datetime
 import os
 import sys
-from sys import argv
 import pandas as pd
-import seaborn as sns
-import matplotlib as plt
 import anndata as ad
 import sklearn.metrics
-import scanpy as sc
-import importlib
 import pickle
 import gzip
-from baseGRN import EnhancerGRN
+import io
+import contextlib
+import multiprocessing
+import scipy.sparse as sp
+from baseGRN import EnhancerGRN  # not called here, but needed to unpickle the base GRN (saved as __main__.EnhancerGRN)
 
 class ModelGRN:
     """
@@ -137,19 +136,25 @@ class ModelGRN:
         importance_ranks = defaultdict(list)
         
         # Loop over the folds
-        for train_index, test_index in kf.split(self.X_train):
+        folds = list(kf.split(self.X_train))
+        for fold, (train_index, test_index) in enumerate(folds):
             X_train_fold, X_test_fold = self.X_train[train_index], self.X_train[test_index]
             y_train_fold, y_test_fold = self.y_train[train_index], self.y_train[test_index]
-            
+
             # Create DMatrix for this fold
             dtrain = xgb.DMatrix(X_train_fold, label=y_train_fold)
             dtest = xgb.DMatrix(X_test_fold, label=y_test_fold)
-            
+
             num_round = self.num_training_rounds
-            watchlist = [(dtrain, "train"), (dtest, "eval")]
-            
+            # xgb.train copies each fold's learning curves into evals_result (dict.update), so only the last fold's
+            # are kept. The training-set curve of the other folds was computed every round and then overwritten,
+            # so it is only computed in the last fold. The models do not change: early stopping watches the last
+            # set in the list, "eval", in every fold.
+            last_fold = fold == len(folds) - 1
+            watchlist = [(dtrain, "train"), (dtest, "eval")] if last_fold else [(dtest, "eval")]
+
             # Train the model
-            model = xgb.train(self.params, dtrain, num_round, evals=watchlist, early_stopping_rounds=20, evals_result=self.evals_result, verbose_eval=False)
+            model = xgb.train(self.params, dtrain, num_round, evals=watchlist, early_stopping_rounds=20, evals_result=self.evals_result if last_fold else {}, verbose_eval=False)
             
             # Predictions
             y_pred_train = model.predict(dtrain)
@@ -179,8 +184,7 @@ class ModelGRN:
                 importance_ranks[feature].append(rank)
         
         # Average the importance scores across all folds
-        #num_folds = len(kf.split(self.X_train))
-        num_folds = sum(1 for _ in kf.split(self.X_train))
+        num_folds = len(folds)
         averaged_importance_scores = {feature: score / num_folds for feature, score in importance_accumulator.items()}
 
         # Calculate the average pairwise rank deviation per feature
@@ -220,6 +224,58 @@ class ModelGRN:
         
         self.data_mean = np.mean(self.y)
 
+class FeatureMatrix:
+    """
+    Gene-by-name column access to an AnnData matrix. columns(idx) returns the same array as
+    adata[:, idx].X.toarray(), without building an AnnData view on every call, and the per-gene
+    "has any signal" flags and complex (clique) sums are cached, because they are the same for every target.
+    With to_csc=True a sparse matrix is converted to CSC once, which makes column slicing fast.
+    """
+    def __init__(self, adata, to_csc=False):
+        X = adata.X
+        # toarray() returns C order for CSR and Fortran order for CSC; keep the layout of the original matrix
+        self._order = ('F' if X.format == 'csc' else 'C') if sp.issparse(X) else None
+        if to_csc and sp.issparse(X) and X.format != 'csc':
+            X = X.tocsc()
+        self.X         = X
+        self.var_names = adata.var.index
+        self.col       = {name: i for i, name in enumerate(self.var_names)}
+        self.n_obs     = adata.n_obs
+        self._has_signal = {}
+        self._cliques    = {}
+
+    def columns(self, idx):
+        sub = self.X[:, idx]
+        return sub.toarray(order=self._order) if sp.issparse(sub) else np.array(sub)
+
+    def isin(self, names):
+        """Column positions of the genes in `names`, in matrix order (as adata.var.index.isin(names))."""
+        return np.flatnonzero(self.var_names.isin(names))
+
+    def has_signal(self, gene):
+        if gene not in self._has_signal:
+            self._has_signal[gene] = bool(np.any(self.columns([self.col[gene]])))
+        return self._has_signal[gene]
+
+    def clique_sum(self, members):
+        """Summed signal of the (sorted) clique members, or None if all of them are zero everywhere."""
+        if members not in self._cliques:
+            clique_matrix = self.columns([self.col[tf] for tf in members])
+            # Sum only if at least one gene in the clique has nonzero expression
+            self._cliques[members] = clique_matrix.sum(axis=1) if np.any(clique_matrix) else None  # Sum across rows (cells)
+        return self._cliques[members]
+
+
+def _as_feature_matrix(adata):
+    return adata if isinstance(adata, FeatureMatrix) else FeatureMatrix(adata)
+
+
+def getTarget(adata, targets):
+    """Target matrix (n_cells x 1) for `targets`, as adata[:, adata.var.index.isin(targets)].X.toarray()."""
+    fm = _as_feature_matrix(adata)
+    return fm.columns(fm.isin(targets))
+
+
 def getTargetAndPredictorExpression(adata, base_eGRN, targets, random_state=42, verbose=True):
     """
     Extract the corresponding features from an adata and returns a matrix.
@@ -228,11 +284,12 @@ def getTargetAndPredictorExpression(adata, base_eGRN, targets, random_state=42, 
     keep the regression as clean as possible. Doing it e.g. like SCENIC causes problems when a TF is predictive (e..g when TF1 regulates TF2 but
     not vice versa, they are both predictive for each other, but TF2-TF1 regression would take away importance score from a true predictor, therefore
     weakening the power when looking at regulatory interactions only. 
+    adata can be an AnnData object or a FeatureMatrix.
     """
+    fm = _as_feature_matrix(adata)
     # prepare target gene
-    print(len(adata.obs_names))
-    filtered_adata = adata[:, adata.var.index.isin(targets)]
-    y = filtered_adata.X.toarray()
+    print(fm.n_obs)
+    y = fm.columns(fm.isin(targets))
 
     if verbose == True:
         print('potential regulators:', len(base_eGRN.tg_tf_map[targets[0]]))
@@ -242,12 +299,12 @@ def getTargetAndPredictorExpression(adata, base_eGRN, targets, random_state=42, 
     # remove target if necessary
     potential_regulators.discard(targets[0])
 
-    filtered_adata = adata[:, adata.var.index.isin(potential_regulators)]
-    X              = filtered_adata.X.toarray()
+    idx = fm.isin(potential_regulators)
+    X   = fm.columns(idx)
 
     if verbose == True:
         print('expressed regulators:', len(X[0]))
-    feature_map = {f"f{i}": name for i, name in enumerate(list(filtered_adata.var.index))}
+    feature_map = {f"f{i}": name for i, name in enumerate(fm.var_names[idx])}
     return y, X, feature_map
 
 
@@ -263,22 +320,23 @@ def getTargetAndPredictorExpressionWithCliques(adata, base_eGRN, targets, clique
     base GRN: clique_member_rule='any' keeps a complex when at least one member is a candidate, 'all' only
     when every member is. Candidate regulators that are not part of any complex feature built for this
     target are used as single-TF features, so no candidate regulator is silently dropped.
+    adata can be an AnnData object or a FeatureMatrix (which caches the complex sums across targets).
     """
+    fm = _as_feature_matrix(adata)
 
     # control for too large cliques
     if maxCliqueSize != None:
         cliques = [clique for clique in cliques if len(clique) <= maxCliqueSize]
-
+        
     # Prepare target gene
-    print(len(adata.obs_names))
-    filtered_adata = adata[:, adata.var.index.isin(targets)]
-    y = filtered_adata.X.toarray()
+    print(fm.n_obs)
+    y = fm.columns(fm.isin(targets))
 
     if verbose:
         print('potential regulators:', len(base_eGRN.tg_tf_map[targets[0]]))
 
     potential_regulators = set(base_eGRN.tg_tf_map[targets[0]])
-
+    
     # Remove target if necessary
     potential_regulators.discard(targets[0])
 
@@ -295,35 +353,32 @@ def getTargetAndPredictorExpressionWithCliques(adata, base_eGRN, targets, clique
     tf_in_clique = set()  # TFs represented by at least one complex feature
 
     for clique in cliques:
-        clique = sorted(tf for tf in clique if tf in adata.var.index)  # Ignore TFs not in adata; sorted for a fixed column order
+        clique = tuple(sorted(tf for tf in clique if tf in fm.col))  # Ignore TFs not in adata; sorted for a fixed column order
         if len(clique) > 1:  # Only consider valid cliques
-            clique_matrix = adata[:, clique].X.toarray()
-
-            # Sum only if at least one gene in the clique has nonzero expression
-            if np.any(clique_matrix):
+            clique_vector = fm.clique_sum(clique)
+            if clique_vector is not None:
                 clique_name = "~".join(clique)  # Sorted to ensure consistency
                 clique_names.append(clique_name)
-                clique_vectors.append(clique_matrix.sum(axis=1))  # Sum across rows (cells)
+                clique_vectors.append(clique_vector)
                 tf_in_clique.update(clique)
 
     # Candidate regulators not represented by a complex feature, sorted so the feature order is reproducible
     singlets = sorted(potential_regulators - tf_in_clique)
 
     # Keep only singlets that are in adata and have nonzero expression
-    singlets = [tf for tf in singlets if tf in adata.var.index and np.any(adata[:, tf].X.A)]
+    singlets = [tf for tf in singlets if tf in fm.col and fm.has_signal(tf)]
 
     # Retrieve expression for singlet regulators
     if singlets:
-        filtered_adata = adata[:, singlets]
-        X_singlets = filtered_adata.X.toarray()
+        X_singlets = fm.columns([fm.col[tf] for tf in singlets])
     else:
-        X_singlets = np.empty((adata.shape[0], 0))  # Empty if no singlets
+        X_singlets = np.empty((fm.n_obs, 0))  # Empty if no singlets
 
     # Combine singlet and clique features
     if clique_vectors:
         X_cliques = np.column_stack(clique_vectors)  # Stack clique feature vectors
     else:
-        X_cliques = np.empty((adata.shape[0], 0))  # Empty if no cliques
+        X_cliques = np.empty((fm.n_obs, 0))  # Empty if no cliques
 
     X = np.hstack([X_singlets, X_cliques]) if X_singlets.size and X_cliques.size else (X_singlets if X_singlets.size else X_cliques)
 
@@ -336,6 +391,75 @@ def getTargetAndPredictorExpressionWithCliques(adata, base_eGRN, targets, clique
 
     return y, X, feature_map
 
+
+CROSS_MODALITY_MODES = ('act_exp', 'exp_act', 'actCOP_exp', 'expCOP_act')
+
+# Inputs shared by all target genes of a run. Set once per process by _init_worker: in the main process when
+# running serially, and in each pool worker (inherited through fork, so the data is not copied per task).
+_RUN = {}
+
+
+def _init_worker(run_inputs):
+    _RUN.clear()
+    _RUN.update(run_inputs)
+
+
+def fitTarget(model_mode, target_gene, run_inputs):
+    """
+    Train the model of one target gene in one model mode ('<predictor omics>_<target omics>', 'COP' = TF complexes).
+    run_inputs: dict with base_eGRN, cliques, params, min_target_sum and 'matrices' {'within'|'cross': (expression, activity)}.
+    Returns (importance scores, rank deviation, evals, (data_mean, train_mae, test_mae, test_mae_std, train_mae_std)),
+    or None if the target is skipped.
+    """
+    base_eGRN = run_inputs['base_eGRN']
+    # cells: the aligned shared cells for cross-modality modes, all cells of the modality otherwise
+    expr_m, act_m = run_inputs['matrices']['cross' if model_mode in CROSS_MODALITY_MODES else 'within']
+    predictor_m = expr_m if model_mode.startswith('exp') else act_m
+    target_m    = expr_m if model_mode.endswith('_exp') else act_m
+
+    # set target gene name
+    target = [target_gene]
+    print(target)
+
+    # get necessary data: predictors from the predictor layer, target from the target layer
+    try:
+        if 'COP' in model_mode:
+            y, X, feature_map = getTargetAndPredictorExpressionWithCliques(predictor_m, base_eGRN, target, run_inputs['cliques'], random_state=40, verbose=True)
+        else:
+            y, X, feature_map = getTargetAndPredictorExpression(predictor_m, base_eGRN, target, random_state=40, verbose=True)
+        if target_m is not predictor_m:
+            y = getTarget(target_m, target)
+    except Exception as e:
+        print('warning: ', target_gene, 'not found:', repr(e))
+        return None
+
+    # Some extra filters, to avoid features with too little counts
+    min_target_sum = run_inputs['min_target_sum']
+    if min_target_sum is not None and y.sum() < min_target_sum:
+        print('skip',  target_gene, 'for number of counts')
+        return None
+
+    if len(X) == 0 or len(X[0]) == 0:
+        print('skip',  target_gene, 'for number of predictors')
+        return None
+
+    # initalize model
+    model = ModelGRN(X, y, feature_map, run_inputs['params'])
+    # prepare train-test split for model
+    model.makeTrainTestSplit()
+    # train model
+    model.trainModelCV()
+    return (model.mapped_importance_scores, model.importance_scores_stdrnk, model.evals_result,
+            (model.data_mean, model.train_mae, model.test_mae, model.test_mae_std, model.train_mae_std))
+
+
+def _fit_target_task(task):
+    """Pool task: run fitTarget with its printed output captured, so the log stays in gene order."""
+    model_mode, target_gene = task
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        result = fitTarget(model_mode, target_gene, _RUN)
+    return target_gene, result, log.getvalue()
 
 
 if __name__ == '__main__':
@@ -409,311 +533,88 @@ if __name__ == '__main__':
     # Optional minimum summed target signal (e.g. 500); targets below it are skipped. None = no filter,
     # which is what the pipeline has effectively always done (the old check printed 'skip' but never skipped).
     min_target_sum = None
-    for model_mode in model_modes:
-        # cells used by this mode: the aligned shared cells for cross-modality modes, all cells otherwise
-        if model_mode in ('act_exp', 'exp_act', 'actCOP_exp', 'expCOP_act'):
-            expr_m, act_m = expression_adata_x, geneactivity_adata_x
-        else:
-            expr_m, act_m = expression_adata_i, geneactivity_adata_i
 
-        for i in range(0, n_gt, step):
-            chunk_start = i
-            chunk_end = i + step - 1   # inclusive, as in the pickle file names
+    # Target genes are trained in parallel worker processes, one single-threaded XGBoost model each: for these small
+    # models that is much faster than one multi-threaded model at a time, and the results are bit-identical
+    # (XGBoost's CPU training does not depend on the thread count). None = one worker per available CPU core.
+    n_workers = None
+    if n_workers is None:
+        n_workers = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
 
-            if chunk_end >= n_gt :
-                chunk_end = n_gt-1
+    # import the cliques (putative TF-TF cooperation complexes)
+    with gzip.open(data_folder + clique_path, "rb") as file:
+        cliques = pickle.load(file)
 
-            # Fresh result dictionaries per chunk, so each pickle holds exactly this mode's chunk
-            TG_models_exp_exp_scores                = {}
-            TG_models_exp_exp_scores_rank_deviation = {}
-            TG_models_exp_exp_evals                 = {}
-            TG_models_exp_exp_pred_performance      = {}
-            print('-----------------------------------------------------------')
-            print(f"Running the model {model_mode}: {chunk_start}-{chunk_end}")
-            print('------------------------------------------------------------')    
-            ##  Define model specific properties. As the logic is always the same, I only put detailed comments to the first
-            a=datetime.utcnow()
-            
+    run_inputs = {
+        'base_eGRN':      base_eGRN,
+        'cliques':        cliques,
+        'params':         dict(params, nthread=1) if n_workers > 1 else params,
+        'min_target_sum': min_target_sum,
+        'matrices': {
+            'within': (FeatureMatrix(expression_adata_i, to_csc=True),  FeatureMatrix(geneactivity_adata_i, to_csc=True)),
+            'cross':  (FeatureMatrix(expression_adata_x, to_csc=True),  FeatureMatrix(geneactivity_adata_x, to_csc=True)),
+        },
+    }
+    print(f"Training with {n_workers} worker process(es)")
+    if n_workers > 1:
+        # workers are started before any model is trained here, so they do not inherit a used OpenMP thread pool
+        pool = multiprocessing.Pool(n_workers, initializer=_init_worker, initargs=(run_inputs,))
+        run_tasks = lambda tasks: pool.imap(_fit_target_task, tasks)
+    else:
+        pool = None
+        _init_worker(run_inputs)
+        run_tasks = lambda tasks: map(_fit_target_task, tasks)
 
-            if model_mode == 'expCOP_exp' or model_mode == 'actCOP_exp':
-                
-                # import the cliques (putative TF-TF cooperation complexes)
-                with gzip.open(data_folder + clique_path, "rb") as file: 
-                    cliques = pickle.load(file)        
+    # (model mode, first gene, last gene) per chunk; chunk_end is inclusive, as in the pickle file names
+    chunks = [(model_mode, i, min(i + step - 1, n_gt - 1)) for model_mode in model_modes for i in range(0, n_gt, step)]
+    # All chunks of all modes go through the pool as one stream, so workers do not wait at the end of each chunk.
+    # Results come back in task order, so every chunk's dictionaries are filled in the same order as a serial run.
+    results = run_tasks([(model_mode, target_gene) for model_mode, chunk_start, chunk_end in chunks
+                         for target_gene in overlapping_genes[chunk_start:chunk_end + 1]])
 
-                # next, prepare the modified feature matrices to only contain TFs that are presumed regulators specified in the baseGRN
-                for target_gene in expr_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
+    for model_mode, chunk_start, chunk_end in chunks:
+        # Fresh result dictionaries per chunk, so each pickle holds exactly this mode's chunk
+        TG_models_exp_exp_scores                = {}
+        TG_models_exp_exp_scores_rank_deviation = {}
+        TG_models_exp_exp_evals                 = {}
+        TG_models_exp_exp_pred_performance      = {}
+        print('-----------------------------------------------------------')
+        print(f"Running the model {model_mode}: {chunk_start}-{chunk_end}")
+        print('------------------------------------------------------------')
+        a=datetime.utcnow()
 
-                    # Remove if not exist 
-                    if target_gene not in expr_m.var_names:
-                        print(target_gene, 'not found')
-                        continue
+        for _ in range(chunk_end - chunk_start + 1):
+            target_gene, result, log = next(results)
+            sys.stdout.write(log)
+            if result is None:
+                continue
+            (TG_models_exp_exp_scores[target_gene], TG_models_exp_exp_scores_rank_deviation[target_gene],
+             TG_models_exp_exp_evals[target_gene], TG_models_exp_exp_pred_performance[target_gene]) = result
 
-                    # set target gene name
-                    target = [target_gene]
-                    print(target)
+        b=datetime.utcnow()
+        print(b-a)   # time until this chunk's last result arrived (the next chunk may already have started)
 
-                    # get necessary data
-                    c=datetime.utcnow()
+        # Create the directory if it doesn't exist
+        if not os.path.exists(base_result_path+run_name+'/model_'+model_mode+'/'):
+            os.makedirs(base_result_path+run_name+'/model_'+model_mode+'/')
 
-                    if model_mode == 'expCOP_exp':
-                        try:
-                            y, X, feature_map   = getTargetAndPredictorExpressionWithCliques(expr_m, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                            
-                    if model_mode == 'actCOP_exp':
-                        # get predictors from expression layer
-                        try:
-                            print('before', len(act_m.obs_names))
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpressionWithCliques(act_m, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                        # get target from expression layer
-                        try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
+        # print(TG_models_exp_exp_scores)
+        # print(base_result_path+run_name+'/model_'+model_mode+'/')
 
-        
-                    # make the regression model
-                    d=datetime.utcnow()
+        # Save the results to pickle files        
+        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'scores.pkl'
+        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
+            pickle.dump(TG_models_exp_exp_scores, file)
+        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'scores_rank_deviation.pkl'
+        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
+            pickle.dump(TG_models_exp_exp_scores_rank_deviation, file)
+        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'evals.pkl'
+        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
+            pickle.dump(TG_models_exp_exp_evals, file)    
+        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'predictive_performance.pkl'
+        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
+            pickle.dump(TG_models_exp_exp_pred_performance, file)
 
-                    # Some extra filters, to avoid features with too little counts
-                    if min_target_sum is not None and y.sum() < min_target_sum:
-                        print('skip',  target_gene, 'for number of counts')
-                        continue
-
-                    if len(X) == 0 or len(X[0]) == 0:
-                        print('skip',  target_gene, 'for number of predictors')
-                        continue
-                    # initalize model
-                    model = ModelGRN(X,y,feature_map, params)
-                    # # prepare train-test split for model
-                    model.makeTrainTestSplit()
-                    # # train model
-                    model.trainModelCV()
-                    TG_models_exp_exp_scores[target_gene]                = model.mapped_importance_scores
-                    TG_models_exp_exp_scores_rank_deviation[target_gene] = model.importance_scores_stdrnk
-                    TG_models_exp_exp_evals[target_gene]                 = model.evals_result
-                    TG_models_exp_exp_pred_performance[target_gene]      = (model.data_mean, model.train_mae, model.test_mae, model.test_mae_std, model.train_mae_std)                    
-                        
-            
-            if model_mode == 'exp_exp' or model_mode == 'act_exp':
-            
-                for target_gene in expr_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
-
-                    # Remove if not exist 
-                    if target_gene not in expr_m.var_names:
-                        print(target_gene, 'not found')
-                        continue
-
-                    # set target gene name
-                    target = [target_gene]
-                    print(target)
-
-                    # get necessary data
-                    c=datetime.utcnow()
-
-                    if model_mode == 'exp_exp':
-                        try:
-                            y, X, feature_map   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                    if model_mode == 'act_exp':
-                        # get predictors from expression layer
-                        try:
-                            print('before', len(act_m.obs_names))
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                        # get target from expression layer
-                        try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-
-                    # # regression model
-                    d=datetime.utcnow()
-
-                    if min_target_sum is not None and y.sum() < min_target_sum:
-                        print('skip',  target_gene, 'for number of counts')
-                        continue
-
-                    if len(X) == 0 or len(X[0]) == 0:
-                        print('skip',  target_gene, 'for number of predictors')
-                        continue
-
-                    model = ModelGRN(X,y,feature_map, params)
-                    # # prepare train-test split for model
-                    model.makeTrainTestSplit()
-                    # # train model
-                    model.trainModelCV()
-                    TG_models_exp_exp_scores[target_gene]                = model.mapped_importance_scores
-                    TG_models_exp_exp_scores_rank_deviation[target_gene] = model.importance_scores_stdrnk
-                    TG_models_exp_exp_evals[target_gene]                 = model.evals_result
-                    TG_models_exp_exp_pred_performance[target_gene]      = (model.data_mean, model.train_mae, model.test_mae, model.test_mae_std, model.train_mae_std)                    
-                            
-            if model_mode == 'act_act' or model_mode == 'exp_act':
-            
-                for target_gene in act_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
-                    # Remove if not exist 
-                    if target_gene not in act_m.var_names:
-                        print(target_gene, 'not found')
-                        continue
-
-                    # set target gene name
-                    target = [target_gene]
-                    print(target)
-
-                    # get necessary data
-                    c=datetime.utcnow()
-
-                    if model_mode == 'act_act':
-                        try:
-                            y, X, feature_map   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                    if model_mode == 'exp_act':
-                        # get predictors from expression layer
-                        try:
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                        # get target from expression layer
-                        try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-
-                
-                    # # regression model
-                    d=datetime.utcnow()
-
-                    if min_target_sum is not None and y.sum() < min_target_sum:
-                        print('skip',  target_gene, 'for number of counts')
-                        continue
-
-                    if len(X) == 0 or len(X[0]) == 0:
-                        print('skip',  target_gene, 'for number of predictors')
-                        continue
-
-                    model = ModelGRN(X,y,feature_map, params)
-                    # # prepare train-test split for model
-                    model.makeTrainTestSplit()
-                    # # train model
-                    model.trainModelCV()
-                    TG_models_exp_exp_scores[target_gene]                = model.mapped_importance_scores
-                    TG_models_exp_exp_scores_rank_deviation[target_gene] = model.importance_scores_stdrnk
-                    TG_models_exp_exp_evals[target_gene]                 = model.evals_result
-                    TG_models_exp_exp_pred_performance[target_gene]      = (model.data_mean, model.train_mae, model.test_mae, model.test_mae_std, model.train_mae_std)
-                    
-
-                    print(d-c)
-                b=datetime.utcnow()
-                print(b-a)
-                
-            if model_mode == 'actCOP_act' or model_mode == 'expCOP_act':
-
-                # import the cliques
-                with gzip.open(data_folder + clique_path, "rb") as file:  # 'wb' means write in binary mode
-                    cliques = pickle.load(file)        
-
-                
-                for target_gene in act_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
-                    # Remove if not exist 
-                    if target_gene not in act_m.var_names:
-                        print(target_gene, 'not found')
-                        continue
-
-                    # set target gene name
-                    target = [target_gene]
-                    print(target)
-
-                    # get necessary data
-                    c=datetime.utcnow()
-                    print(len(act_m.obs), len(expr_m.obs))
-
-                    if model_mode == 'actCOP_act':
-                        try:
-                            y, X, feature_map   = getTargetAndPredictorExpressionWithCliques(act_m, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                    if model_mode == 'expCOP_act':
-                        # get predictors from expression layer
-                        try:
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpressionWithCliques(expr_m, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-                        # get target from expression layer
-                        try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
-                        except Exception as e:
-                            print('warning: ',target_gene, 'not found:', repr(e))
-                            continue
-
-                    # print(X.shape[0], y.shape[0])
-                    # if X.shape[0] != y.shape[0]:
-                    #     print(X.shape[0], y.shape[0], 'skip')
-                    #     continue
-                    
-                    # # regression model
-                    d=datetime.utcnow()
-
-                    if min_target_sum is not None and y.sum() < min_target_sum:
-                        print('skip',  target_gene, 'for number of counts')
-                        continue
-
-                    if len(X) == 0 or len(X[0]) == 0:
-                        print('skip',  target_gene, 'for number of predictors')
-                        continue
-
-                    model = ModelGRN(X,y,feature_map, params)
-                    # # prepare train-test split for model
-                    model.makeTrainTestSplit()
-                    # # train model
-                    model.trainModelCV()
-                    TG_models_exp_exp_scores[target_gene]                = model.mapped_importance_scores
-                    TG_models_exp_exp_scores_rank_deviation[target_gene] = model.importance_scores_stdrnk
-                    TG_models_exp_exp_evals[target_gene]                 = model.evals_result
-                    TG_models_exp_exp_pred_performance[target_gene]      = (model.data_mean, model.train_mae, model.test_mae, model.test_mae_std, model.train_mae_std)
-                    
-
-                    print(d-c)
-                b=datetime.utcnow()
-                print(b-a)
-
-
-            # Create the directory if it doesn't exist
-            if not os.path.exists(base_result_path+run_name+'/model_'+model_mode+'/'):
-                os.makedirs(base_result_path+run_name+'/model_'+model_mode+'/')
-
-            # print(TG_models_exp_exp_scores)
-            # print(base_result_path+run_name+'/model_'+model_mode+'/')
-
-            # Save the results to pickle files        
-            path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'scores.pkl'
-            with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-                pickle.dump(TG_models_exp_exp_scores, file)
-            path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'scores_rank_deviation.pkl'
-            with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-                pickle.dump(TG_models_exp_exp_scores_rank_deviation, file)
-            path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'evals.pkl'
-            with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-                pickle.dump(TG_models_exp_exp_evals, file)    
-            path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'predictive_performance.pkl'
-            with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-                pickle.dump(TG_models_exp_exp_pred_performance, file)
-
-
+    if pool is not None:
+        pool.close()
+        pool.join()

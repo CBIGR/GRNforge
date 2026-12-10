@@ -1,9 +1,7 @@
 import os
-import sys
+from itertools import chain
 import pandas as pd
 import numpy as np
-import seaborn as sns
-import matplotlib as plt
 import pickle
 
 # 1. base GRN inference
@@ -135,20 +133,17 @@ class EnhancerGRN:
         # filter TFBS for motif score threshold
         filtered_peaks = self.Full_TFBS_data[self.Full_TFBS_data[motif_score_index] >=  motif_score_threshold]
 
-        for index, row in filtered_peaks.iterrows():
-            # get the name of the motif, as well as its peak position
-            source = row[motif_name_index]
-            target = str(row[peak_start_index])+'_'+str(row[peak_start_index+1])+'_'+str(row[peak_start_index+2])
-            # add it to the tfbs_re_map
-            if source not in self.tfbs_re_map:
-                self.tfbs_re_map[str(source)] = {str(target)}
-            else:
-                self.tfbs_re_map[str(source)].add(str(target))
-            # add the inverse to re_tfbs_map
-            if target not in self.re_tfbs_map:
-                self.re_tfbs_map[target] = {str(str(source))}
-            else:
-                self.re_tfbs_map[target].add(str(str(source)))
+        # motif name and RE name (chr_start_end) per row, built column-wise instead of with iterrows()
+        sources = filtered_peaks[motif_name_index].astype(str)
+        targets = (filtered_peaks[peak_start_index].astype(str) + '_' + filtered_peaks[peak_start_index+1].astype(str)
+                   + '_' + filtered_peaks[peak_start_index+2].astype(str))
+
+        tfbs_re_map = self.tfbs_re_map
+        re_tfbs_map = self.re_tfbs_map
+        for source, target in zip(sources.tolist(), targets.tolist()):
+            # add it to the tfbs_re_map, and the inverse to re_tfbs_map
+            tfbs_re_map.setdefault(source, set()).add(target)
+            re_tfbs_map.setdefault(target, set()).add(source)
                 
     def create_tf_re_map(self):
         """
@@ -195,44 +190,34 @@ class EnhancerGRN:
         # first, filter to desired max TSS distance. 
         Filtered_TG_peak_data = self.Full_TG_peak_data.copy()
 
-        # since we need to check rather specific condtions, we do it in a zip loop and not in the df
-        pass_filter = []
-        for i,j,k in zip(Filtered_TG_peak_data[peak_start_index], Filtered_TG_peak_data[peak_end_index], Filtered_TG_peak_data[tss_index]):
-            center_of_peak = j-(int(j-i)/2)
-            # check position for upstream condition
-            if center_of_peak <= k:
-                if abs(k-center_of_peak) <= TSS_threshold_up:
-                    pass_filter.append(True)
-                else:
-                    pass_filter.append(False)
-            else:
-                # also reached for a missing (NaN) TSS, which then fails the test below
-                if abs(k-center_of_peak) <= TSS_threshold_down:
-                    pass_filter.append(True)
-                else:
-                    pass_filter.append(False)
+        # Peak centre to TSS distance, upstream (centre <= TSS) and downstream thresholds, computed column-wise.
+        # A missing (NaN) TSS fails both tests.
+        start = Filtered_TG_peak_data[peak_start_index].to_numpy()
+        end   = Filtered_TG_peak_data[peak_end_index].to_numpy()
+        tss   = Filtered_TG_peak_data[tss_index].to_numpy()
+        width = end - start
+        if width.dtype.kind == 'f':
+            width = np.trunc(width)   # int() of a float truncates toward zero
+        center_of_peak = end - width / 2
+        distance = np.abs(tss - center_of_peak)
+        upstream = center_of_peak <= tss
+        pass_filter = np.where(upstream, distance <= TSS_threshold_up, distance <= TSS_threshold_down)
         Filtered_TG_peak_data['pass_filter'] = pass_filter
         Filtered_TG_peak_data = Filtered_TG_peak_data[Filtered_TG_peak_data['pass_filter'] == True]
-        
+
 #        Filtered_TG_peak_data = Filtered_TG_peak_data[ abs( abs(Filtered_TG_peak_data[peak_start_index]-Filtered_TG_peak_data[peak_end_index]) - Filtered_TG_peak_data[tss_index]) <= TSS_threshold_up   ]
         self.test_variable = Filtered_TG_peak_data.copy()
         # Last, create re_tg_map and tg_re_map based on the filter set-up
-        
-        for index, row in Filtered_TG_peak_data.iterrows():
-            TG   = str(row[gene_id_index])
-            peak = str(row[chromosome_index])+'_'+str(row[peak_start_index])+'_'+str(row[peak_end_index])
-            # add TG_RE layer
-            if TG not in self.tg_re_map:
-                self.tg_re_map[TG] = set()
-                self.tg_re_map[TG].add(peak)
-            else:
-                self.tg_re_map[TG].add(peak)
-            # add RE_TG layer
-            if peak not in self.re_tg_map:
-                self.re_tg_map[peak] = set()
-                self.re_tg_map[peak].add(TG)
-            else:
-                self.re_tg_map[peak].add(TG)
+        TGs   = Filtered_TG_peak_data[gene_id_index].astype(str)
+        peaks = (Filtered_TG_peak_data[chromosome_index].astype(str) + '_' + Filtered_TG_peak_data[peak_start_index].astype(str)
+                 + '_' + Filtered_TG_peak_data[peak_end_index].astype(str))
+
+        tg_re_map = self.tg_re_map
+        re_tg_map = self.re_tg_map
+        for TG, peak in zip(TGs.tolist(), peaks.tolist()):
+            # add TG_RE layer, and RE_TG layer
+            tg_re_map.setdefault(TG, set()).add(peak)
+            re_tg_map.setdefault(peak, set()).add(TG)
                 
     def create_tf_tg_map(self):
         """
@@ -241,23 +226,27 @@ class EnhancerGRN:
         to an effect that every TF connects to every TG
         """
 
-        # Create TF-TG relation based on TF-RE and RE-TG relation
-        for TF in self.tf_re_map.keys():
-            for RE in self.tf_re_map[TF]:
-                if RE in self.re_tg_map:
-                    for TG in self.re_tg_map[RE]:
-                        # fill tf_tg_map
-                        if TF not in self.tf_tg_map:
-                            self.tf_tg_map[TF] = set()
-                            self.tf_tg_map[TF].add(TG)
-                        else:
-                            self.tf_tg_map[TF].add(TG)
-                        # fill tg_tf_map
-                        if TG not in self.tg_tf_map:
-                            self.tg_tf_map[TG] = set()
-                            self.tg_tf_map[TG].add(TF)
-                        else:
-                            self.tg_tf_map[TG].add(TF)
+        # Create TF-TG relation based on TF-RE and RE-TG relation.
+        # Per TF, the TGs of all its REs are collected in first-seen order (dict.fromkeys), which inserts
+        # them in the same order as a nested RE -> TG loop would, at C speed.
+        re_tg_map = self.re_tg_map
+        empty     = ()
+        for TF, REs in self.tf_re_map.items():
+            TGs = dict.fromkeys(chain.from_iterable(re_tg_map.get(RE, empty) for RE in REs))
+            if not TGs:
+                continue
+            # fill tf_tg_map (fed element by element through an iterator, like repeated .add(): set(dict)
+            # would pre-size the table and change the set's iteration order)
+            if TF not in self.tf_tg_map:
+                self.tf_tg_map[TF] = set()
+            self.tf_tg_map[TF].update(iter(TGs))
+            # fill tg_tf_map
+            tg_tf_map = self.tg_tf_map
+            for TG in TGs:
+                if TG not in tg_tf_map:
+                    tg_tf_map[TG] = {TF}
+                else:
+                    tg_tf_map[TG].add(TF)
 
 
 

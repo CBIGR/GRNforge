@@ -10,11 +10,11 @@ import xgboost as xgb
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_squared_error
 from sklearn.metrics import mean_absolute_error
-from scipy.stats import pearsonr, spearmanr
+from scipy.stats import pearsonr, spearmanr, hypergeom
 import sklearn.metrics
 import sklearn as sk
 import scanpy as sc
-from pyscenic.aucell import create_rankings, enrichment, aucell, derive_auc_threshold, create_rankings
+from pyscenic.aucell import create_rankings, enrichment, aucell, aucell4r, derive_auc_threshold
 from ctxcore.genesig import GeneSignature
 from pySCENIC_binarization import binarize
 from pySCENIC_binarization import derive_threshold
@@ -309,24 +309,16 @@ def makePandasNetwork(regulons, interactions):
     TF_TG_interactions_binary = {}
     TF_TG_interactions_weighted = {}
 
+    # one fixed order, shared by all regulons (sorted: a set's order changes with the per-process hash seed)
+    all_target_genes = sorted(all_target_genes)
+
     for TF, tg_dict in regulons.items():
-        # Prepare the interaction and status lists
-        interaction_list = []
-        status_binary_list = []
-        status_weighted_list = []
-
         # Iterate over all target genes to build interaction keys and status
-        for target_gene in all_target_genes:
-            interaction_key = f"{TF}~{target_gene}"
-            interaction_list.append(interaction_key)
-
-            # For binary interaction (1 if interaction exists, 0 if not)
-            status_binary = 1 if interaction_key in interactions else 0
-            status_binary_list.append(status_binary)
-
-            # For weighted interaction (importance score)
-            status_weighted = tg_dict.get(target_gene, 0)
-            status_weighted_list.append(status_weighted)
+        interaction_list = [f"{TF}~{target_gene}" for target_gene in all_target_genes]
+        # For binary interaction (1 if interaction exists, 0 if not)
+        status_binary_list = [1 if interaction_key in interactions else 0 for interaction_key in interaction_list]
+        # For weighted interaction (importance score)
+        status_weighted_list = [tg_dict.get(target_gene, 0) for target_gene in all_target_genes]
 
         # Create DataFrames
         TF_TG_interactions_binary[TF] = pd.DataFrame({
@@ -526,7 +518,7 @@ def rankIntegration(list_interactions, mode='maxrank', interactions = 30000, min
         
     if mode != 'PCA':
         ranked_networks = []
-        # calculate ranks (lowest rank = highest value)
+        # calculate ranks (highest value = highest rank number, so a higher integrated rank is better)
         for network in list_interactions:
             ranked_networks.append( rank_dict_values(network) )
         #print(ranked_networks[1])
@@ -869,7 +861,7 @@ if __name__ == "__main__" :
     adata_filtered     = adata[adata.obs.index.isin(adata_annotation.obs_names)].copy()
     ex_matrix          = pd.DataFrame(data = adata_filtered.X.toarray(), index=adata_filtered.obs_names, columns=adata_filtered.var_names)
     geneactivity_adata = sc.read_h5ad(path_to_geneactivity)
-    ac_matrix          = pd.DataFrame(data = geneactivity_adata.X.toarray(), index=geneactivity_adata.obs_names, columns=geneactivity_adata.var_names)
+    # (A dense gene-activity matrix for AUCell is not built: every network is scored on ex_matrix, see debugging.md A10.)
 
     # contains only portein-conding genes (in case we want to clean up a bit the TGs)
     transcript_annotation = pd.read_csv("data/universal_files/all_ensembl_transcripts.csv", index_col=0)
@@ -891,7 +883,8 @@ if __name__ == "__main__" :
     # cluster_df.to_csv('../../../../data//human_PBMC_10x_10k/enhlink/clusters.tsv', index=False, sep='\t')
     print("Identifying threshold...")
     # Calculate the dropout rate for each feature (gene) in the activity matrix. For expression, we already have it at this point
-    dropout_percentage = np.sum(geneactivity_adata.X == 0, axis=0) / geneactivity_adata.shape[0] * 100
+    # (zeros per gene = cells - nonzero entries; same counts as np.sum(X == 0, axis=0) without building X == 0)
+    dropout_percentage = (geneactivity_adata.shape[0] - (geneactivity_adata.X != 0).sum(axis=0)) / geneactivity_adata.shape[0] * 100
 
     # Reshape the dropout percentages to be a column vector
     dropout_percentage = dropout_percentage.reshape(-1, 1)
@@ -959,10 +952,9 @@ if __name__ == "__main__" :
     print("Running model...")
     models = ['exp_exp',  'act_act', 'exp_act', 'act_exp', 'expCOP_exp', 'actCOP_act', 'expCOP_act', 'actCOP_exp']
 
-    # Define data structure
+    # Define data structure. Only the scores and the predictive performance are used below; the per-chunk
+    # *_scores_rank_deviation.pkl and *_evals.pkl files written by modelling_v5.py are not read here.
     TG_models_scores            = {}
-    TG_models_rank_deviation    = {}
-    TG_models_evals             = {}
     TG_models_pred_performance  = {}
 
     # load results: adapt ranges towards how the model was split
@@ -980,32 +972,6 @@ if __name__ == "__main__" :
                 else:
                     TG_models_scores[m].update(scores)
                     
-        # load rank deviations
-        folder_path = gparent_dir + '/' +base_result_path+run_name + '/' + 'model_' + m
-        file_names = [f for f in os.listdir(folder_path) if f.endswith("_scores_rank_deviation.pkl")]
-        file_names = sorted(file_names)
-        
-        for file_name in file_names:
-            with gzip.open(folder_path + '/' +file_name, 'rb') as handle:
-                scores = pickle.load(handle)
-                if m not in TG_models_rank_deviation:
-                    TG_models_rank_deviation[m] = scores
-                else:
-                    TG_models_rank_deviation[m].update(scores)
-                    
-        # load model evals
-        folder_path = gparent_dir + '/' +base_result_path+run_name + '/' + 'model_' + m
-        file_names = [f for f in os.listdir(folder_path) if f.endswith("_evals.pkl")]
-        file_names = sorted(file_names)
-        
-        for file_name in file_names:
-            with gzip.open(folder_path + '/' +file_name, 'rb') as handle:
-                scores = pickle.load(handle)
-                if m not in TG_models_evals:
-                    TG_models_evals[m] = scores
-                else:
-                    TG_models_evals[m].update(scores)        
-                    
         # load model performacnce
         folder_path = gparent_dir + '/' +base_result_path+run_name + '/' + 'model_' + m
         file_names = [f for f in os.listdir(folder_path) if f.endswith("_predictive_performance.pkl")]
@@ -1019,16 +985,6 @@ if __name__ == "__main__" :
                 else:
                     TG_models_pred_performance[m].update(scores)
     
-
-    # get a set with all RE names
-    re_set = set(base_eGRN.re_tfbs_map.keys())
-
-    a = base_eGRN.Full_peak_data.copy()
-    #a['id'] = a['chrom']+'_'+str(a['start'])+'_'+str(a['end'])
-    a['start'] = a['start'].astype(str)
-    a['end'] = a['end'].astype(str)
-    a['id']=a['chrom']+'_'+a['start']+'_'+a['end']
-    sorted(a['id'])
 
     # Now genereate the actual GRNs for each model
     # Current settings:
@@ -1108,6 +1064,10 @@ if __name__ == "__main__" :
     # Calculate Regulon Activities for networks with AUCell
     print("Calculating regulon activities...")
     all_activity_matrices = {}
+    # aucell(ex_matrix, ..., seed=250) ranks ex_matrix on every call; the ranking is the same each time, so do it once
+    # and score each network with aucell4r on it (aucell is exactly create_rankings + aucell4r).
+    expression_rankings = create_rankings(ex_matrix, seed=250)
+    aucell_compiled     = False
     for sample in new_samples:
         net = regulons_all[sample]
             
@@ -1120,13 +1080,14 @@ if __name__ == "__main__" :
         # import sigantures
         signatures = GeneSignature.from_gmt(path_to_signature+'/'+sample+'_singatures.tsv', field_separator='\t', gene_separator='\t')
         
-        # Check some percentiles => or simply use default of 0.05 as cut-off
-        percentiles = derive_auc_threshold(ex_matrix)
-        percentiles
-
         # Calculate AUCell. Every network, including those that predict gene activity (act_act, actCOP_act,
         # exp_act, expCOP_act), is scored on the expression matrix (debugging.md A10).
-        aucs_mtx = aucell(ex_matrix, signatures, auc_threshold=0.05, seed=250, num_workers=4)
+        if not aucell_compiled and len(signatures) > 0:
+            # The AUC kernel is numba-compiled on first use. Compile it here once, so the 4 forked workers inherit it
+            # instead of each recompiling it on every call (that took ~10x longer than the scoring itself).
+            aucell4r(expression_rankings, signatures[:1], auc_threshold=0.05, num_workers=1)
+            aucell_compiled = True
+        aucs_mtx = aucell4r(expression_rankings, signatures, auc_threshold=0.05, num_workers=4)
         all_activity_matrices[sample] = aucs_mtx
 
         # export
