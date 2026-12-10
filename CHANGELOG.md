@@ -23,7 +23,8 @@ nothing changes: on the test dataset all outputs are identical to before.
 - **Stage 4** builds the stage-3 folder path with `os.path.join`, so an absolute path in the config works.
 - **`hpc/run_stages.slurm`** runs stages 2-4, or a subset, for one dataset on the VSC, with the 2023a
   modules and `OMP_PROC_BIND` unset. The VSC sets that variable, which pins OpenMP programs and their
-  forked workers to one core.
+  forked workers to one core. GimmeMotifs is loaded only where the cluster has it; donphan does not.
+  A `check` stage prints the input matrices' shapes and value ranges.
 - Checked on the test dataset: without a config, 131 of 131 outputs are identical to before. With a
   config that moves every input and output to absolute paths, all outputs are identical. With
   `resume`, a re-run skips all 8 chunks. After one chunk is deleted, it redoes only that chunk, with

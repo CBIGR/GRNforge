@@ -67,7 +67,7 @@ It also exports `PYTHONHASHSEED=0` and sets the BLAS thread counts to 1, which p
 
 ### On the UGent VSC
 
-`hpc/run_stages.slurm` runs stages 2–4, or a subset, for one dataset from a clone of this repository, with the 2023a modules: `Single-cell-python-bundle`, `XGBoost/2.1.3-gfbf-2023a`, `pySCENIC` and `GimmeMotifs`. GimmeMotifs is only needed because stage 1's motif-mapping pickle holds gimmemotifs objects. Submit it from the clone's root:
+`hpc/run_stages.slurm` runs stages 2–4, or a subset, for one dataset from a clone of this repository, with the 2023a modules `Single-cell-python-bundle`, `XGBoost/2.1.3-gfbf-2023a` and `pySCENIC`, plus `GimmeMotifs` where the cluster has it. GimmeMotifs is only needed to unpickle stage 1's motif mapping, which holds gimmemotifs `Motif` objects. A copy with `str(motif)` keys, in the same order, gives identical stage-2 maps without it. `STAGES="check"` prints the shape and value range of the config's input matrices. Submit it from the clone's root:
 
 ```bash
 sbatch -M doduo --cpus-per-task=N --mem=XG --time=HH:MM:SS --output=<run folder>/logs/%x_%j.out \

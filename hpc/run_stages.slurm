@@ -16,6 +16,7 @@
 #
 # Resumable: with "resume": true in the config, stage 3 skips chunks whose output is complete, so the same line
 # continues a run that hit its walltime (run it with STAGES="3 4" to skip stage 2).
+# STAGES may also hold "check": print the shape and value range of the config's input matrices (takes seconds).
 set -euo pipefail
 : "${GRNFORGE_CONFIG:?set GRNFORGE_CONFIG (--export=ALL,GRNFORGE_CONFIG=...)}"
 STAGES=${STAGES:-"2 3 4"}
@@ -23,9 +24,10 @@ STAGES=${STAGES:-"2 3 4"}
 # Software from the module tree of the cluster the job runs on; one toolchain generation (2023a).
 source /usr/share/lmod/lmod/init/bash
 module --force swap "cluster/${SLURM_CLUSTER_NAME:?not in a Slurm job}"
-module --nx load Single-cell-python-bundle/2024.02-foss-2023a XGBoost/2.1.3-gfbf-2023a \
-                 pySCENIC/0.12.1-20240311-foss-2023a GimmeMotifs/0.17.2-foss-2023a
-# GimmeMotifs: only to unpickle stage 1's motif mapping in stage 2.
+module --nx load Single-cell-python-bundle/2024.02-foss-2023a XGBoost/2.1.3-gfbf-2023a pySCENIC/0.12.1-20240311-foss-2023a
+# GimmeMotifs is only needed to unpickle a motif mapping that holds gimmemotifs objects (stage 1's output). A mapping
+# with plain string keys works without it. Not every cluster has the module (donphan has not).
+if module is-avail GimmeMotifs/0.17.2-foss-2023a 2>/dev/null; then module --nx load GimmeMotifs/0.17.2-foss-2023a; fi
 
 # The pipeline parallelises with worker processes (stage 3: one single-threaded XGBoost model per worker; stage 4:
 # AUCell and binarisation pools). BLAS/OpenMP threads stay at 1: threads in a parent that later forks can deadlock
@@ -46,11 +48,30 @@ mem=${SLURM_MEM_PER_NODE:-?}M git=$(git rev-parse --short HEAD 2>/dev/null || ec
 stages='${STAGES}' config=${GRNFORGE_CONFIG} start=$(date -Is)"
 echo "cores usable by this process: $(python -c 'import os; print(len(os.sched_getaffinity(0)))')"
 module list 2>&1 | tail -n +2
-python -c "import numpy, pandas, anndata, scipy, sklearn, xgboost, numba, pyscenic, ctxcore, gimmemotifs; \
+python -c "import numpy, pandas, anndata, scipy, sklearn, xgboost, numba, pyscenic, ctxcore; \
 print('numpy', numpy.__version__, 'pandas', pandas.__version__, 'anndata', anndata.__version__, 'xgboost', xgboost.__version__, \
 'numba', numba.__version__, 'pyscenic', pyscenic.__version__)"
 
 for stage in $STAGES; do
+  if [ "$stage" = check ]; then
+    python - <<'PY'
+import json, os, numpy as np, anndata as ad, scipy.sparse as sp
+cfg = json.load(open(os.environ['GRNFORGE_CONFIG']))
+m = {}
+for key in ('expression_h5ad', 'geneactivity_h5ad', 'annotation_h5ad'):
+    if key not in cfg: continue
+    a = ad.read_h5ad(cfg[key], backed='r'); m[key] = a
+    if 'X' not in a.file: print(f'{key}: {a.shape}, no X'); continue
+    X = a.X[:min(500, a.n_obs)]
+    X = X.toarray() if sp.issparse(X) else np.asarray(X)
+    print(f'{key}: {a.shape}, X {X.dtype}, first {len(X)} cells: max {X.max():.4g}, '
+          f'integer-valued {bool(np.all(X == np.round(X)))}, var has pct_dropout_by_counts: {"pct_dropout_by_counts" in a.var}')
+e, g = m.get('expression_h5ad'), m.get('geneactivity_h5ad')
+if e is not None and g is not None:
+    print(f'genes in both: {len(set(e.var_names) & set(g.var_names))}; cells in both: {len(set(e.obs_names) & set(g.obs_names))}')
+PY
+    continue
+  fi
   case $stage in
     2) script=scripts/GRNforge/grn_prediction/baseGRN.py ;;
     3) script=scripts/GRNforge/grn_prediction/modelling_v5.py ;;
