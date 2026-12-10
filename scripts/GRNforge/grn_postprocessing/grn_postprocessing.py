@@ -244,27 +244,31 @@ def prepareCollecTRIGoldStandard(path, evidence_score=1, complex_filter = 'compl
 
 def normalizeImportanceScores(scores, top_k_threshold=None, scaling_factor=100):
     """
-    Take all importance scores, and rank them by their relative contribution with regard to 
+    Take all importance scores, and rank them by their relative contribution with regard to
     the total sum of importance scores.
+    Returns new dictionaries; the input is not modified.
     """
-    new_scores = scores.copy()
+    new_scores = {}
     for TG in scores:
         if top_k_threshold == None:
             sum_over_scores = np.sum(list(scores[TG].values()))
         else:
-            sum_over_scores = np.sum(sorted(list(scores[TG].values()), reverse=True)[:top_k_threshold]) 
+            sum_over_scores = np.sum(sorted(list(scores[TG].values()), reverse=True)[:top_k_threshold])
+        new_scores[TG] = {}
         for TF in scores[TG]:
             new_scores[TG][TF] = (scores[TG][TF]/sum_over_scores)*scaling_factor
     return new_scores
 
-def normalizeForModelPerformance(scores, performance, scaling_factor=1, score_type=1):
+def normalizeForModelPerformance(scores, performance, scaling_factor=1, score_type=2):
     """
     Take all importance scores, and multiply them by a factor that represents
     the [0-1] scaled model performance. Model performance is calcuated relatively to offset the different
     expression ranges by validating it against a mean baseline (mae_prediction/mean_TG)
-    The performance dictionary contains tuples of (mean, train_error, test_error)
+    The performance dictionary contains tuples of (mean, train_error, test_error, test_error_std, train_error_std),
+    as written by modelling_v5.py. score_type picks the error: 2 = held-out (cross-validation) MAE, 1 = training MAE.
+    Returns new dictionaries; the input is not modified.
     """
-    new_scores = scores.copy()
+    new_scores = {}
 
     # prepare model scaling factor
     error             = []
@@ -273,7 +277,7 @@ def normalizeForModelPerformance(scores, performance, scaling_factor=1, score_ty
     for i in performance:
         #if performance[i][0]:
         mean.append(performance[i][0])
-        error.append(performance[i][1])
+        error.append(performance[i][score_type])
         if mean[-1] > 0:
             error_mean_ratio[i] = error[-1]/mean[-1]   # if error < mean, the coefficient is < 1
         else:
@@ -287,6 +291,7 @@ def normalizeForModelPerformance(scores, performance, scaling_factor=1, score_ty
         error_mean_ratio[TG] =  1-(error_mean_ratio[TG]/max_error_mean_ratio)    
     
     for TG in scores:
+        new_scores[TG] = {}
         for TF in scores[TG]:
             new_scores[TG][TF] = scores[TG][TF] * error_mean_ratio[TG]
     return new_scores
@@ -359,6 +364,9 @@ def makeCustomNetwork(scores, minimum_regulon_size=10, number_edges=100000, filt
         if filter_TGs !=  None and TG not in filter_TGs:
             continue
         for TF, score in tf_dict.items():
+            # no self-loops: a TF predicting its own signal is not a regulatory edge
+            if TF == TG:
+                continue
             inital_interactions.append((TF, TG, score))
             TF_list.append(TF)
             TG_list.append(TG)
@@ -390,6 +398,9 @@ def makeCustomNetwork(scores, minimum_regulon_size=10, number_edges=100000, filt
 
     # Ensure we do not exceed available edges
     number_edges = min(number_edges, len(inital_interactions))
+    if number_edges == 0:
+        print('WARNING: no interactions left after filtering, returning an empty network')
+        return {}, {}, {}, {}
 
     # Find the threshold score at position `number_edges`
     thres = inital_interactions[number_edges - 1][2]  # (TF, TG, score) → score
@@ -485,7 +496,7 @@ def rank_dict_values(interactions):
     #break
     return ranks
 
-def rankIntegration(list_interactions, mode='maxrank', interactions = 30000, minimum_regulon_size = 10, verbose=False):
+def rankIntegration(list_interactions, mode='maxrank', interactions = 30000, minimum_regulon_size = 10, verbose=False, pca_min_abs_corr=0.5):
     """
     Function to integrate two or more networks based on the rank of interactions. Differernt integration modes are:
     maxrank:    Per interaction, take the maximum rank across all networks => This mode preserves best individual high ranks between networks
@@ -494,15 +505,22 @@ def rankIntegration(list_interactions, mode='maxrank', interactions = 30000, min
     minrank:    A meme implementation for test reasons. Expected to give you the worst network in comparison
     boostrank:  Tries to given an advantage ot edges that were found in multiple models. Same as meanrank, but considers the worsed rank for
                 edges that do not exist in one model
+    PCA:        Score each interaction by the first principal component across networks. If PC1 correlates with the mean
+                score across networks less than pca_min_abs_corr (absolute value), PC1 does not reflect the consensus:
+                a warning is printed and the integration falls back to meanrank. pca_min_abs_corr=None disables the fallback.
+
+    The top `interactions` edges are selected by integrated score; ties are broken by interaction name.
 
     Input:  list_interactions
     Output: regulons_integrated, interactions_integrated, TF_TG_interactions_binary, TF_TG_interactions_weighted
     """
+    requested_interactions = interactions
 
-    # get all possible interactions 
+    # get all possible interactions (sorted, so the result does not depend on set iteration order)
     all_possible_interactions = set()
     for network in list_interactions:
         all_possible_interactions.update(set(list(network.keys())))
+    all_possible_interactions = sorted(all_possible_interactions)
 
     print(len(all_possible_interactions))
         
@@ -577,15 +595,23 @@ def rankIntegration(list_interactions, mode='maxrank', interactions = 30000, min
         df = df.T
         
         print('PCA')
-        pcn = PCA(n_components=2).fit_transform(df)
+        pca = PCA(n_components=2)
+        pcn = pca.fit_transform(df)
         pc1 = pcn[:, 0] # 0 = first
         print('check direction and fix if necessary')
         mean_scores = df.mean(axis=1).values   # average across all models for each interaction
-        print(np.corrcoef(pc1.flatten(), mean_scores)[0, 1])
-        if np.corrcoef(pc1.flatten(), mean_scores)[0, 1] < 0:
+        corr = np.corrcoef(pc1.flatten(), mean_scores)[0, 1]
+        print(f'PC1 explained variance ratio: {pca.explained_variance_ratio_[0]:.3f}; '
+              f'correlation of PC1 with the mean score across networks: {corr:.3f}')
+        if corr < 0:
             print('flip axis direction')
             pc1 = -pc1
-        
+        if pca_min_abs_corr is not None and not abs(corr) >= pca_min_abs_corr:
+            print(f'WARNING: |r| = {abs(corr):.3f} is below {pca_min_abs_corr}: PC1 does not reflect the consensus '
+                  f'across networks. Falling back to meanrank for this integration.')
+            return rankIntegration(list_interactions, mode='meanrank', interactions=requested_interactions,
+                                   minimum_regulon_size=minimum_regulon_size, verbose=verbose)
+
         print('integrated_interactions')
         integrated_interactions = dict(zip(df.index, pc1.flatten()))
   
@@ -598,27 +624,22 @@ def rankIntegration(list_interactions, mode='maxrank', interactions = 30000, min
     print(len(integrated_interactions))
 
     if verbose:
-        print(f"Total initial interactions: {len(inital_interactions)}")
+        print(f"Total initial interactions: {len(integrated_interactions)}")
 
     # Ensure we do not exceed available edges
     number_edges = min(interactions, len(integrated_interactions))
+    if number_edges == 0:
+        print('WARNING: no interactions to integrate, returning an empty network')
+        return {}, {}, {}, {}
 
-    # Find the threshold score at position `number_edges`
-    thres = sorted(list(integrated_interactions.values()), reverse=True)[number_edges - 1]  # (TF, TG, score) → score
-    #print(sorted(list(integrated_interactions.values()), reverse=True))
-    #print(sorted(list(integrated_interactions.values()), reverse=True))
-    #print(thres, number_edges)
-    #print(number_edges)
+    # Take the `number_edges` highest-scoring edges. Rank-based scores tie a lot, so edges tied at the cut-off
+    # are included up to `number_edges`, in order of interaction name (reproducible).
+    ranked_interactions = sorted(integrated_interactions.items(), key=lambda kv: (-kv[1], kv[0]))
     selected_interactions = []
-    for edge in integrated_interactions:
+    for edge, score in ranked_interactions[:number_edges]:
         TF = edge.split('~')[0]
         TG = edge.split('~')[1]
-        score = integrated_interactions[edge]
-        #print(TF, TG, score)
-        if len(selected_interactions) >= number_edges:
-            break
-        if score > thres:# or (score == thres and len(integrated_interactions) < number_edges):
-            selected_interactions.append((TF, TG, score))
+        selected_interactions.append((TF, TG, score))
         
     #print(selected_interactions)
     if verbose:
@@ -719,7 +740,7 @@ def delineateComplexScores(scores, mode='max'):
                     new_scores[TG][TF] = scores[TG][TF]
                 else:
                     if new_scores[TG][TF] < scores[TG][TF]:
-                        new_scores[TG][i] =  scores[TG][TF]    
+                        new_scores[TG][TF] =  scores[TG][TF]
     return new_scores
 
 def makeTFBSenrichedNetwork(df, minimum_regulon_size=10, number_edges=100000, filter_TGs=None, verbose=True):
@@ -831,7 +852,7 @@ if __name__ == "__main__" :
     path_to_signature = 'results/human_PBMC_10x_10k/GRN_test_runs/run_1'
     get_annotation_adata  = 'data/test/PBMC10k_gex_normalized_log1p_ann_testing.h5ad'
     models = ['exp_exp',  'act_act', 'exp_act', 'act_exp', 'expCOP_exp', 'actCOP_act', 'expCOP_act', 'actCOP_exp']
-    path_to_thresholds = path_to_signature + '/threshold.csv'
+    path_to_thresholds = path_to_signature + '/threshold_{sample}.csv'  # one file per network
     # load blacklist for genes with overlapping gene bodies in the ATAC-activity based networks to avoid artifical gene activity correlations
     print("Loading data...")
     path_bed_overlap = 'data/universal_files/overlapping_genes.bed'
@@ -854,10 +875,17 @@ if __name__ == "__main__" :
     transcript_annotation = pd.read_csv("data/universal_files/all_ensembl_transcripts.csv", index_col=0)
     only_proteincoding_genes = set(transcript_annotation['symbol'])
 
-    # save protein coding gene list in a txt format Style
-    with open("data/universal_files/protein_coding_genes.txt", "w") as f:
-        for item in only_proteincoding_genes:
-            f.write(f"{item}\n")
+    # save protein coding gene list in a txt format Style. The file is tracked in git: only rewrite it when the
+    # gene set changed, so a run does not reorder it (set iteration order varies between runs).
+    protein_coding_path = "data/universal_files/protein_coding_genes.txt"
+    existing_lines = None
+    if os.path.exists(protein_coding_path):
+        with open(protein_coding_path) as f:
+            existing_lines = f.read().split('\n')
+    if existing_lines is None or set(existing_lines) - {''} != {f"{item}" for item in only_proteincoding_genes}:
+        with open(protein_coding_path, "w") as f:
+            for item in only_proteincoding_genes:
+                f.write(f"{item}\n")
 
     # cluster_df = pd.DataFrame({'Barcode': geneactivity_adata.obs['leiden'].index, 'Cluster': geneactivity_adata.obs['leiden']})
     # cluster_df.to_csv('../../../../data//human_PBMC_10x_10k/enhlink/clusters.tsv', index=False, sep='\t')
@@ -1036,19 +1064,19 @@ if __name__ == "__main__" :
         # get scores, normalize them by model, using the sum of the top k scores
         new_scores     = normalizeImportanceScores(TG_models_scores[model], top_k_threshold=k)
 
-        # delineate the complexes if score is in model
+        # delineate the complexes if score is in model (on the normalized scores)
         if "COP" in model:
-            new_scores     = delineateComplexScores(TG_models_scores[model])
+            new_scores     = delineateComplexScores(new_scores)
 
         # multiply models by performance score to limit the influence of worse performing models
         new_scores_all = normalizeForModelPerformance(new_scores, TG_models_pred_performance[model])
 
-        # Filter act models also for blacklisted interactions
+        # Filter act models also for blacklisted interactions (on a copy: the other models keep the plain TSS filter)
         if model == 'act_act' or model == 'actCOP_act':
-            filter_int_TSS.difference_update(blacklist)
-            regulons_all[model], interactions_all[model], TF_TG_interactions_binary_all[model], TF_TG_interactions_weighted_all[model] = makeCustomNetwork(new_scores_all, minimum_regulon_size=min_reg_size, number_edges=n_edges, filter_TGs=filter_TGs, filter_interactions=filter_int_TSS, filter_interactions_keep=True, verbose=False)
+            model_filter = filter_int_TSS - blacklist
         else:
-            regulons_all[model], interactions_all[model], TF_TG_interactions_binary_all[model], TF_TG_interactions_weighted_all[model] = makeCustomNetwork(new_scores_all, minimum_regulon_size=min_reg_size, number_edges=n_edges, filter_TGs=filter_TGs, filter_interactions=filter_int_TSS, filter_interactions_keep=True, verbose=False)
+            model_filter = filter_int_TSS
+        regulons_all[model], interactions_all[model], TF_TG_interactions_binary_all[model], TF_TG_interactions_weighted_all[model] = makeCustomNetwork(new_scores_all, minimum_regulon_size=min_reg_size, number_edges=n_edges, filter_TGs=filter_TGs, filter_interactions=model_filter, filter_interactions_keep=True, verbose=False)
 
     # load enhancer-based models
     # for model in ['enh_exp', 'enh_act']:
@@ -1096,7 +1124,8 @@ if __name__ == "__main__" :
         percentiles = derive_auc_threshold(ex_matrix)
         percentiles
 
-        # Calculate AUCell
+        # Calculate AUCell. Every network, including those that predict gene activity (act_act, actCOP_act,
+        # exp_act, expCOP_act), is scored on the expression matrix (debugging.md A10).
         aucs_mtx = aucell(ex_matrix, signatures, auc_threshold=0.05, seed=250, num_workers=4)
         all_activity_matrices[sample] = aucs_mtx
 
@@ -1105,7 +1134,7 @@ if __name__ == "__main__" :
 
         # Calculate thresholds 
         thresholds = binarize(aucs_mtx.T.values, seed=43, num_workers=3, method="hdt")
-        pd.DataFrame({'regulon': list(aucs_mtx.columns) , 'thresholds':list(thresholds)}).to_csv(path_to_thresholds, index=False)
+        pd.DataFrame({'regulon': list(aucs_mtx.columns) , 'thresholds':list(thresholds)}).to_csv(path_to_thresholds.format(sample=sample), index=False)
 
         # Create binary matrix
         bin_mat = pd.DataFrame(aucs_mtx.T.values > thresholds.values.reshape(-1,1), dtype=int)

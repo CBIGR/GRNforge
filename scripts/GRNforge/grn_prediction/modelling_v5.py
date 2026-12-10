@@ -104,10 +104,8 @@ class ModelGRN:
         Since for now I want to have access to all models via pickle, it demands way too much space on the disk.
         Lets see how much remains when we clean up everything but the model itself... this is sufficently small.
         """
-        self.params                = params    # Dictionalry to pass to XGboost
-        self.X                     = X
-        self.y                     = y
-        self.feature_map           = feature_map
+        self.X                     = None
+        self.y                     = None
         self.X_train               = None
         self.X_test                = None
         self.y_train               = None
@@ -217,8 +215,8 @@ class ModelGRN:
         # Store final metrics
         self.test_mae = mean_test_mae
         self.train_mae = mean_train_mae
-        self.test_mae_std = mean_test_mae
-        self.train_mae_std = mean_train_mae
+        self.test_mae_std = std_test_mae
+        self.train_mae_std = std_train_mae
         
         self.data_mean = np.mean(self.y)
 
@@ -237,12 +235,12 @@ def getTargetAndPredictorExpression(adata, base_eGRN, targets, random_state=42, 
     y = filtered_adata.X.toarray()
 
     if verbose == True:
-        print('potential regulators:', len(base_eGRN.tg_tf_map[target[0]]))
+        print('potential regulators:', len(base_eGRN.tg_tf_map[targets[0]]))
 
-    potential_regulators = base_eGRN.tg_tf_map[target[0]]
+    # copy, so removing the target does not edit the base GRN shared by all modes
+    potential_regulators = set(base_eGRN.tg_tf_map[targets[0]])
     # remove target if necessary
-    if target[0] in potential_regulators:
-        potential_regulators.remove(target[0])             
+    potential_regulators.discard(targets[0])
 
     filtered_adata = adata[:, adata.var.index.isin(potential_regulators)]
     X              = filtered_adata.X.toarray()
@@ -254,17 +252,23 @@ def getTargetAndPredictorExpression(adata, base_eGRN, targets, random_state=42, 
 
 
 
-def getTargetAndPredictorExpressionWithCliques(adata, base_eGRN, targets, cliques, random_state=42, maxCliqueSize=20, verbose=True):
+def getTargetAndPredictorExpressionWithCliques(adata, base_eGRN, targets, cliques, random_state=42, maxCliqueSize=20, clique_member_rule='any', verbose=True):
     """
     Extract the corresponding features from an adata and return a matrix.
     The target should only be one gene, and predictors can be multiple genes, including cliques.
     The clique in this case is a TF-complex, and this function creates the corresponding unified expression vectors acorss all clique members.
+
+    Per target, a complex is only used if it does not contain the target itself (otherwise the target's
+    own signal is among its predictors) and if its members are candidate regulators of the target in the
+    base GRN: clique_member_rule='any' keeps a complex when at least one member is a candidate, 'all' only
+    when every member is. Candidate regulators that are not part of any complex feature built for this
+    target are used as single-TF features, so no candidate regulator is silently dropped.
     """
 
     # control for too large cliques
     if maxCliqueSize != None:
         cliques = [clique for clique in cliques if len(clique) <= maxCliqueSize]
-        
+
     # Prepare target gene
     print(len(adata.obs_names))
     filtered_adata = adata[:, adata.var.index.isin(targets)]
@@ -274,31 +278,39 @@ def getTargetAndPredictorExpressionWithCliques(adata, base_eGRN, targets, clique
         print('potential regulators:', len(base_eGRN.tg_tf_map[targets[0]]))
 
     potential_regulators = set(base_eGRN.tg_tf_map[targets[0]])
-    
+
     # Remove target if necessary
     potential_regulators.discard(targets[0])
 
-    # Identify which TFs belong to a clique
-    tf_in_clique = set().union(*cliques)  # All TFs that are in at least one clique
-    singlets = potential_regulators - tf_in_clique  # TFs that are not in any clique
-
-    # Keep only singlets that are in adata and have nonzero expression
-    singlets = [tf for tf in singlets if tf in adata.var.index and np.any(adata[:, tf].X.A)]
+    # Keep only complexes without the target whose members are candidate regulators of the target
+    if clique_member_rule not in ('any', 'all'):
+        raise ValueError("clique_member_rule must be 'any' or 'all'")
+    member_test = any if clique_member_rule == 'any' else all
+    cliques = [clique for clique in cliques
+               if targets[0] not in clique and member_test(tf in potential_regulators for tf in clique)]
 
     # Compute clique-based features
     clique_names = []
     clique_vectors = []
+    tf_in_clique = set()  # TFs represented by at least one complex feature
 
     for clique in cliques:
-        clique = [tf for tf in clique if tf in adata.var.index]  # Ignore TFs not in adata
+        clique = sorted(tf for tf in clique if tf in adata.var.index)  # Ignore TFs not in adata; sorted for a fixed column order
         if len(clique) > 1:  # Only consider valid cliques
             clique_matrix = adata[:, clique].X.toarray()
-            
+
             # Sum only if at least one gene in the clique has nonzero expression
             if np.any(clique_matrix):
-                clique_name = "~".join(sorted(clique))  # Sort to ensure consistency
+                clique_name = "~".join(clique)  # Sorted to ensure consistency
                 clique_names.append(clique_name)
                 clique_vectors.append(clique_matrix.sum(axis=1))  # Sum across rows (cells)
+                tf_in_clique.update(clique)
+
+    # Candidate regulators not represented by a complex feature, sorted so the feature order is reproducible
+    singlets = sorted(potential_regulators - tf_in_clique)
+
+    # Keep only singlets that are in adata and have nonzero expression
+    singlets = [tf for tf in singlets if tf in adata.var.index and np.any(adata[:, tf].X.A)]
 
     # Retrieve expression for singlet regulators
     if singlets:
@@ -375,55 +387,53 @@ if __name__ == '__main__':
     geneactivity_adata = ad.read_h5ad(data_folder + geneactivity_adata_path)
 
     # Filter only for genes found in both modalities
-    overlapping_genes  = set(expression_adata.var_names).intersection(set(geneactivity_adata.var_names))
-    expression_adata_i = expression_adata[:, list(overlapping_genes)].copy()
-    geneactivity_adata_i = geneactivity_adata[:, list(overlapping_genes)].copy()
+    # (sorted: a set's order depends on the per-process hash seed, and the gene order sets the feature column order)
+    overlapping_genes  = sorted(set(expression_adata.var_names).intersection(set(geneactivity_adata.var_names)))
+    expression_adata_i = expression_adata[:, overlapping_genes].copy()
+    geneactivity_adata_i = geneactivity_adata[:, overlapping_genes].copy()
+
+    # The cross-modality modes take X from one matrix and y from the other, so both must hold the same cells
+    # in the same row order. Build that aligned pair once; the same-modality modes keep all cells of their modality.
+    common_cells         = expression_adata_i.obs_names.intersection(geneactivity_adata_i.obs_names, sort=False)
+    expression_adata_x   = expression_adata_i[common_cells, :].copy()
+    geneactivity_adata_x = geneactivity_adata_i[common_cells, :].copy()
+    assert list(expression_adata_x.obs_names) == list(geneactivity_adata_x.obs_names)
     
 
     
     ## Train all models 
 
-    #Define all dictionaries to collect the results per model for different scores and values
-    
-    TG_models_exp_exp_scores            = {}
-    TG_models_exp_exp_scores_rank_deviation = {}
-    TG_models_exp_exp_evals             = {}
-    TG_models_exp_exp_pred_performance  = {}
-    TG_models_exp_exp_pred_performance  = {}
-    
-    TG_models_act_act_scores            = {}
-    TG_models_act_act_evals             = {}
-    TG_models_act_act_pred_performance  = {}
-    
-    TG_models_exp_act_scores            = {}
-    TG_models_exp_act_evals             = {}
-    TG_models_exp_act_pred_performance  = {}
-    
-    TG_models_act_exp_scores            = {}
-    TG_models_act_exp_evals             = {}
-    TG_models_act_exp_pred_performance  = {}
-        
     model_modes = ['exp_exp', 'expCOP_exp',  'expCOP_act', 'act_act', 'exp_act', 'act_exp', 'actCOP_exp', 'actCOP_act']
     n_gt = len(overlapping_genes)
     step = 1000
+    # Optional minimum summed target signal (e.g. 500); targets below it are skipped. None = no filter,
+    # which is what the pipeline has effectively always done (the old check printed 'skip' but never skipped).
+    min_target_sum = None
     for model_mode in model_modes:
+        # cells used by this mode: the aligned shared cells for cross-modality modes, all cells otherwise
+        if model_mode in ('act_exp', 'exp_act', 'actCOP_exp', 'expCOP_act'):
+            expr_m, act_m = expression_adata_x, geneactivity_adata_x
+        else:
+            expr_m, act_m = expression_adata_i, geneactivity_adata_i
+
         for i in range(0, n_gt, step):
             chunk_start = i
-            chunk_end = i + step - 1
+            chunk_end = i + step - 1   # inclusive, as in the pickle file names
 
             if chunk_end >= n_gt :
                 chunk_end = n_gt-1
+
+            # Fresh result dictionaries per chunk, so each pickle holds exactly this mode's chunk
+            TG_models_exp_exp_scores                = {}
+            TG_models_exp_exp_scores_rank_deviation = {}
+            TG_models_exp_exp_evals                 = {}
+            TG_models_exp_exp_pred_performance      = {}
             print('-----------------------------------------------------------')
             print(f"Running the model {model_mode}: {chunk_start}-{chunk_end}")
             print('------------------------------------------------------------')    
             ##  Define model specific properties. As the logic is always the same, I only put detailed comments to the first
             a=datetime.utcnow()
             
-            if model_mode == 'act_exp' or model_mode == 'exp_act' or model_mode == 'actCOP_exp' or model_mode == 'expCOP_act':
-                # filter only for same cells across modalities to avoid missmatches
-                expression_adata_i   = expression_adata_i[expression_adata_i.obs_names.isin(set(geneactivity_adata_i.obs_names).intersection(set(expression_adata_i.obs_names))), :]
-                geneactivity_adata_i =  geneactivity_adata_i[geneactivity_adata_i.obs_names.isin(set(geneactivity_adata_i.obs_names).intersection(set(expression_adata_i.obs_names))), :]
-
 
             if model_mode == 'expCOP_exp' or model_mode == 'actCOP_exp':
                 
@@ -432,10 +442,10 @@ if __name__ == '__main__':
                     cliques = pickle.load(file)        
 
                 # next, prepare the modified feature matrices to only contain TFs that are presumed regulators specified in the baseGRN
-                for target_gene in expression_adata_i.var_names[chunk_start:chunk_end]:#base_eGRN.TF_set: 
+                for target_gene in expr_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
 
                     # Remove if not exist 
-                    if target_gene not in expression_adata_i.var_names:
+                    if target_gene not in expr_m.var_names:
                         print(target_gene, 'not found')
                         continue
 
@@ -448,24 +458,24 @@ if __name__ == '__main__':
 
                     if model_mode == 'expCOP_exp':
                         try:
-                            y, X, feature_map   = getTargetAndPredictorExpressionWithCliques(expression_adata_i, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X, feature_map   = getTargetAndPredictorExpressionWithCliques(expr_m, base_eGRN, target, cliques, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                             
                     if model_mode == 'actCOP_exp':
                         # get predictors from expression layer
                         try:
-                            print('before', len(geneactivity_adata_i.obs_names))
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpressionWithCliques(geneactivity_adata_i, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            print('before', len(act_m.obs_names))
+                            y_not_used, X, feature_map   = getTargetAndPredictorExpressionWithCliques(act_m, base_eGRN, target, cliques, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                         # get target from expression layer
                         try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(expression_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
 
         
@@ -473,8 +483,9 @@ if __name__ == '__main__':
                     d=datetime.utcnow()
 
                     # Some extra filters, to avoid features with too little counts
-                    if sum(y) < 500:
+                    if min_target_sum is not None and y.sum() < min_target_sum:
                         print('skip',  target_gene, 'for number of counts')
+                        continue
 
                     if len(X) == 0 or len(X[0]) == 0:
                         print('skip',  target_gene, 'for number of predictors')
@@ -493,10 +504,10 @@ if __name__ == '__main__':
             
             if model_mode == 'exp_exp' or model_mode == 'act_exp':
             
-                for target_gene in expression_adata_i.var_names[chunk_start:chunk_end]:#base_eGRN.TF_set: 
+                for target_gene in expr_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
 
                     # Remove if not exist 
-                    if target_gene not in expression_adata_i.var_names:
+                    if target_gene not in expr_m.var_names:
                         print(target_gene, 'not found')
                         continue
 
@@ -509,30 +520,31 @@ if __name__ == '__main__':
 
                     if model_mode == 'exp_exp':
                         try:
-                            y, X, feature_map   = getTargetAndPredictorExpression(expression_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X, feature_map   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                     if model_mode == 'act_exp':
                         # get predictors from expression layer
                         try:
-                            print('before', len(geneactivity_adata_i.obs_names))
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpression(geneactivity_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            print('before', len(act_m.obs_names))
+                            y_not_used, X, feature_map   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                         # get target from expression layer
                         try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(expression_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
 
                     # # regression model
                     d=datetime.utcnow()
 
-                    if sum(y) < 500:
+                    if min_target_sum is not None and y.sum() < min_target_sum:
                         print('skip',  target_gene, 'for number of counts')
+                        continue
 
                     if len(X) == 0 or len(X[0]) == 0:
                         print('skip',  target_gene, 'for number of predictors')
@@ -550,9 +562,9 @@ if __name__ == '__main__':
                             
             if model_mode == 'act_act' or model_mode == 'exp_act':
             
-                for target_gene in geneactivity_adata_i.var_names[chunk_start:chunk_end]:#base_eGRN.TF_set: 
+                for target_gene in act_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
                     # Remove if not exist 
-                    if target_gene not in geneactivity_adata_i.var_names:
+                    if target_gene not in act_m.var_names:
                         print(target_gene, 'not found')
                         continue
 
@@ -565,30 +577,31 @@ if __name__ == '__main__':
 
                     if model_mode == 'act_act':
                         try:
-                            y, X, feature_map   = getTargetAndPredictorExpression(geneactivity_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X, feature_map   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                     if model_mode == 'exp_act':
                         # get predictors from expression layer
                         try:
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpression(expression_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y_not_used, X, feature_map   = getTargetAndPredictorExpression(expr_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                         # get target from expression layer
                         try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(geneactivity_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
 
                 
                     # # regression model
                     d=datetime.utcnow()
 
-                    if sum(y) < 500:
+                    if min_target_sum is not None and y.sum() < min_target_sum:
                         print('skip',  target_gene, 'for number of counts')
+                        continue
 
                     if len(X) == 0 or len(X[0]) == 0:
                         print('skip',  target_gene, 'for number of predictors')
@@ -616,9 +629,9 @@ if __name__ == '__main__':
                     cliques = pickle.load(file)        
 
                 
-                for target_gene in geneactivity_adata_i.var_names[chunk_start:chunk_end]:#base_eGRN.TF_set: 
+                for target_gene in act_m.var_names[chunk_start:chunk_end + 1]:#base_eGRN.TF_set: 
                     # Remove if not exist 
-                    if target_gene not in geneactivity_adata_i.var_names:
+                    if target_gene not in act_m.var_names:
                         print(target_gene, 'not found')
                         continue
 
@@ -628,26 +641,26 @@ if __name__ == '__main__':
 
                     # get necessary data
                     c=datetime.utcnow()
-                    print(len(geneactivity_adata_i.obs), len(expression_adata_i.obs))
+                    print(len(act_m.obs), len(expr_m.obs))
 
                     if model_mode == 'actCOP_act':
                         try:
-                            y, X, feature_map   = getTargetAndPredictorExpressionWithCliques(geneactivity_adata_i, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X, feature_map   = getTargetAndPredictorExpressionWithCliques(act_m, base_eGRN, target, cliques, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                     if model_mode == 'expCOP_act':
                         # get predictors from expression layer
                         try:
-                            y_not_used, X, feature_map   = getTargetAndPredictorExpressionWithCliques(expression_adata_i, base_eGRN, target, cliques, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y_not_used, X, feature_map   = getTargetAndPredictorExpressionWithCliques(expr_m, base_eGRN, target, cliques, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
                         # get target from expression layer
                         try:
-                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(geneactivity_adata_i, base_eGRN, target, random_state=40, verbose=True)
-                        except:
-                            print('warning: ',target_gene, 'not found')
+                            y, X_not_used, feature_map_not_used   = getTargetAndPredictorExpression(act_m, base_eGRN, target, random_state=40, verbose=True)
+                        except Exception as e:
+                            print('warning: ',target_gene, 'not found:', repr(e))
                             continue
 
                     # print(X.shape[0], y.shape[0])
@@ -658,8 +671,9 @@ if __name__ == '__main__':
                     # # regression model
                     d=datetime.utcnow()
 
-                    if sum(y) < 500:
+                    if min_target_sum is not None and y.sum() < min_target_sum:
                         print('skip',  target_gene, 'for number of counts')
+                        continue
 
                     if len(X) == 0 or len(X[0]) == 0:
                         print('skip',  target_gene, 'for number of predictors')

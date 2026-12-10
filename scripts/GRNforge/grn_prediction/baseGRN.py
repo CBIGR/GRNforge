@@ -1,3 +1,4 @@
+import os
 import sys
 import pandas as pd
 import numpy as np
@@ -59,7 +60,7 @@ class EnhancerGRN:
         Alternative input: a list or set of TFs
         """
         if type(path) == str:
-            self.TF_set = set(pd.read_csv(Lovering_TF_list, header=None)[0])
+            self.TF_set = set(pd.read_csv(path, header=None)[0])
         if type(path) == set or type(path) == list:
             self.TF_set = set(path)
         
@@ -163,19 +164,20 @@ class EnhancerGRN:
             # Check whether the motif has annotated TFs that bind it
             if motif1 in self.tfbs_tf_map:
 
-                # add for each TF the set of REs it binds too
+                # add for each TF the set of REs it binds too (union over all its motifs).
+                # Copy on first insert so the map never shares a set object with tfbs_re_map.
                 for TF in self.tfbs_tf_map[motif1]:
                     if TF not in self.tf_re_map:
-                        self.tf_re_map[TF] = self.tfbs_re_map[motif1]
+                        self.tf_re_map[TF] = set(self.tfbs_re_map[motif1])
                     else:
-                        self.tf_re_map[TF].union(self.tfbs_re_map[motif1])
+                        self.tf_re_map[TF].update(self.tfbs_re_map[motif1])
 
                 # add for each RE all TF that bind it
                 for RE in self.tfbs_re_map[motif1]:
                     if RE not in self.re_tf_map:
-                        self.re_tf_map[RE] = self.tfbs_tf_map[motif1]
+                        self.re_tf_map[RE] = set(self.tfbs_tf_map[motif1])
                     else:
-                        self.re_tf_map[RE].union(self.tfbs_tf_map[motif1])
+                        self.re_tf_map[RE].update(self.tfbs_tf_map[motif1])
                         
     def create_re_tg_map(self, TSS_threshold_up=500000, TSS_threshold_down=500000, chromosome_index=0, peak_start_index=1, peak_end_index = 2, tss_index = 6, gene_id_index=8):
         """
@@ -203,7 +205,8 @@ class EnhancerGRN:
                     pass_filter.append(True)
                 else:
                     pass_filter.append(False)
-            if center_of_peak > k:
+            else:
+                # also reached for a missing (NaN) TSS, which then fails the test below
                 if abs(k-center_of_peak) <= TSS_threshold_down:
                     pass_filter.append(True)
                 else:
@@ -299,6 +302,7 @@ if __name__ == "__main__" :
     # first delete the variable that causes problems with reloading since it needs CellOracle:
     base_eGRN.TF_motif_data = None
     # export the pickle
+    os.makedirs('models', exist_ok=True)
     with open('models/baseGRN_500k.pickle', 'wb') as handle:
         pickle.dump(base_eGRN, handle, protocol=pickle.HIGHEST_PROTOCOL)
     print("Model saved!")

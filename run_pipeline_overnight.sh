@@ -25,7 +25,7 @@
 #
 # Known issues in the pipeline itself are catalogued in debugging.md. This script works
 # around the environment-level ones (B1, B2, B8) and pins PYTHONHASHSEED to blunt the
-# reproducibility problem (A5); it does NOT patch any of the correctness bugs.
+# reproducibility problem (A5); the correctness bugs themselves are fixed in the scripts.
 
 set -o pipefail
 
@@ -460,12 +460,13 @@ def load(p):
 
 base = "results/human_PBMC_10x_10k/GRN_test_runs/run_1"
 
-# A1: if the stage-3 dicts were shared, every mode's score pickle is a superset of the
-# previous mode's and the later modes have identical or near-identical key sets.
+# A1: if the stage-3 dicts were shared across modes, a gene that one mode skipped would carry another mode's
+# result, i.e. identical importance scores in two modes. Different modes use different predictors, so a fixed
+# pipeline gives no identical score dicts. (All modes modelling the same genes is expected and fine.)
 print("  [A1] cross-mode contamination of stage-3 score pickles")
 modes = ["exp_exp", "act_act", "exp_act", "act_exp",
          "expCOP_exp", "actCOP_act", "expCOP_act", "actCOP_exp"]
-keysets = {}
+scores = {}
 for m in modes:
     files = sorted(glob.glob(os.path.join(base, f"model_{m}", "*_scores.pkl")))
     if not files:
@@ -474,32 +475,27 @@ for m in modes:
     d = {}
     for f in files:
         d.update(load(f))
-    keysets[m] = set(d)
+    scores[m] = d
     print(f"    {m:12s} {len(d):5d} target genes")
 
-if len(keysets) > 1:
-    names = list(keysets)
-    identical = [ (a, b) for i, a in enumerate(names) for b in names[i+1:]
-                  if keysets[a] == keysets[b] ]
-    if identical:
-        print(f"    -> {len(identical)} mode pairs have IDENTICAL target-gene sets.")
-        print("       Expected if debugging.md A1 is unfixed; suspicious otherwise.")
-    else:
-        print("    -> all modes have distinct target-gene sets")
+names = list(scores)
+copies = sum(1 for i, a in enumerate(names) for b in names[i+1:]
+             for g in set(scores[a]) & set(scores[b]) if scores[a][g] == scores[b][g])
+if len(names) > 1:
+    flag = "" if copies == 0 else "  <-- copied results, see debugging.md A1"
+    print(f"    -> target genes with identical scores in two modes: {copies}{flag}")
 
-# A4: chunk pickles named model_0_99 should hold 100 genes, not 99.
-print("  [A4] off-by-one in chunk slicing")
+# A4: chunk files are named by their inclusive gene range. Fewer genes than the range is normal when genes
+# are skipped (no candidate regulators); see the stage-3 log for the reason per gene.
+print("  [A4] genes per stage-3 chunk")
 for m in modes[:1]:
     for f in sorted(glob.glob(os.path.join(base, f"model_{m}", "*_scores.pkl"))):
         stem = os.path.basename(f).replace("_scores.pkl", "")
         try:
-            _, lo, hi = stem.split("_")[0], int(stem.split("_")[1]), int(stem.split("_")[2])
+            lo, hi = int(stem.split("_")[1]), int(stem.split("_")[2])
         except (ValueError, IndexError):
             continue
-        n = len(load(f))
-        expect = hi - lo + 1
-        flag = "" if n == expect else "  <-- one short, see A4"
-        print(f"    {os.path.basename(f)}: {n} genes, filename implies {expect}{flag}")
+        print(f"    {os.path.basename(f)}: {len(load(f))} genes modelled, range {lo}-{hi} ({hi - lo + 1} genes)")
 
 # Empty regulons would make the AUCell step meaningless.
 print("  [B3] degenerate / empty networks")
@@ -514,7 +510,9 @@ for p in nets:
         continue
     n_tf = len(r)
     n_edge = sum(len(v) for v in r.values())
+    n_self = sum(1 for tf, tgs in r.items() if tf in tgs)
     flag = "  <-- EMPTY" if n_edge == 0 else ""
+    flag += f"  <-- {n_self} self-loops, see debugging.md A13" if n_self else ""
     print(f"    {os.path.basename(p):55s} {n_tf:4d} TFs {n_edge:7d} edges{flag}")
 PY
 }
