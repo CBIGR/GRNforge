@@ -834,15 +834,22 @@ if __name__ == "__main__" :
 
     print("-----------------Post-processing step-----------------")
     print("------------------------------------------------------")
-    # Folder set-up
-    base_result_path = 'results/human_PBMC_10x_10k/GRN_test_runs/'
-    run_name         = 'run_1'
-    result_folder_1       = 'results/'
-    path_to_expression    = 'data/test/PBMC10k_gex_normalized_log1p_testing.h5ad'
-    path_to_geneactivity = 'data/test/PBMC10k_gene_activity_matrix_testing.h5ad'
+    # Folder set-up (defaults: the bundled test dataset; GRNFORGE_CONFIG can override them, see run_config.py)
+    from run_config import load_run_config
+    config = load_run_config()
+    base_result_path = os.path.join(config.get('stage3_results', 'results/human_PBMC_10x_10k/GRN_test_runs/'), '')
+    run_name         = config.get('run_name', 'run_1')
+    result_folder_1       = config.get('networks_folder', 'results/')
+    path_to_expression    = config.get('expression_h5ad', 'data/test/PBMC10k_gex_normalized_log1p_testing.h5ad')
+    path_to_geneactivity = config.get('geneactivity_h5ad', 'data/test/PBMC10k_gene_activity_matrix_testing.h5ad')
     # path_to_regulons      = 'results/GRN_test_runs/run_1/models_pruned/'
-    path_to_signature = 'results/human_PBMC_10x_10k/GRN_test_runs/run_1'
-    get_annotation_adata  = 'data/test/PBMC10k_gex_normalized_log1p_ann_testing.h5ad'
+    path_to_signature = config.get('signature_folder', os.path.join(base_result_path, run_name))
+    get_annotation_adata  = config.get('annotation_h5ad', 'data/test/PBMC10k_gex_normalized_log1p_ann_testing.h5ad')
+    base_grn_path         = config.get('base_grn', 'models/baseGRN_500k.pickle')
+    aucell_workers        = config.get('aucell_workers', 4)
+    binarize_workers      = config.get('binarize_workers', 3)
+    os.makedirs(result_folder_1, exist_ok=True)
+    os.makedirs(path_to_signature, exist_ok=True)
     models = ['exp_exp',  'act_act', 'exp_act', 'act_exp', 'expCOP_exp', 'actCOP_act', 'expCOP_act', 'actCOP_exp']
     path_to_thresholds = path_to_signature + '/threshold_{sample}.csv'  # one file per network
     # load blacklist for genes with overlapping gene bodies in the ATAC-activity based networks to avoid artifical gene activity correlations
@@ -911,7 +918,7 @@ if __name__ == "__main__" :
 
     # load eGRN structure
     # influence of TSS distance on network performance
-    with open('models/baseGRN_500k.pickle', 'rb') as handle:
+    with open(base_grn_path, 'rb') as handle:
         base_eGRN = pickle.load(handle)
 
     for TSS_thres in [500000, 250000, 100000, 50000, 25000, 10000, 2500]:
@@ -960,7 +967,7 @@ if __name__ == "__main__" :
     # load results: adapt ranges towards how the model was split
     for m in models:
         # load scores
-        folder_path = gparent_dir + '/' +base_result_path+run_name + '/' + 'model_' + m
+        folder_path = os.path.join(gparent_dir, base_result_path + run_name, 'model_' + m)
         file_names = [f for f in os.listdir(folder_path) if f.endswith("_scores.pkl")]
         file_names = sorted(file_names)
         
@@ -973,7 +980,7 @@ if __name__ == "__main__" :
                     TG_models_scores[m].update(scores)
                     
         # load model performacnce
-        folder_path = gparent_dir + '/' +base_result_path+run_name + '/' + 'model_' + m
+        folder_path = os.path.join(gparent_dir, base_result_path + run_name, 'model_' + m)
         file_names = [f for f in os.listdir(folder_path) if f.endswith("_predictive_performance.pkl")]
         file_names = sorted(file_names)
         
@@ -1087,14 +1094,14 @@ if __name__ == "__main__" :
             # instead of each recompiling it on every call (that took ~10x longer than the scoring itself).
             aucell4r(expression_rankings, signatures[:1], auc_threshold=0.05, num_workers=1)
             aucell_compiled = True
-        aucs_mtx = aucell4r(expression_rankings, signatures, auc_threshold=0.05, num_workers=4)
+        aucs_mtx = aucell4r(expression_rankings, signatures, auc_threshold=0.05, num_workers=aucell_workers)
         all_activity_matrices[sample] = aucs_mtx
 
         # export
         aucs_mtx.T.to_csv(base_result_path+run_name+'/regulon_activity_AUCell'+sample+'regulon_activity.csv')
 
         # Calculate thresholds 
-        thresholds = binarize(aucs_mtx.T.values, seed=43, num_workers=3, method="hdt")
+        thresholds = binarize(aucs_mtx.T.values, seed=43, num_workers=binarize_workers, method="hdt")
         pd.DataFrame({'regulon': list(aucs_mtx.columns) , 'thresholds':list(thresholds)}).to_csv(path_to_thresholds.format(sample=sample), index=False)
 
         # Create binary matrix

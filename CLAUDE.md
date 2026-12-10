@@ -25,7 +25,7 @@ Optional external tools (not needed when using the bundled test dataset):
 
 ## Running the pipeline
 
-All commands are run from the **repository root** — every script uses paths hardcoded relative to the project root (e.g. `'data/test/'`, `'results/human_PBMC_10x_10k/'`, `'models/'`), not CLI arguments or config files. There's no way to change input/output paths except editing the constants near the top of each script (or its `__main__` block).
+All commands are run from the **repository root**. Every script's default paths are relative to it and point at the bundled test dataset (e.g. `'data/test/'`, `'results/human_PBMC_10x_10k/'`, `'models/'`). To run another dataset, set `GRNFORGE_CONFIG` to a JSON file that overrides the input and output paths of stages 2–4; `scripts/GRNforge/grn_prediction/run_config.py` lists the keys. Keep that file next to the run's outputs, and don't commit configs with VSC paths, because the repository is public. Parameters such as `n_edges` and the XGBoost `params` are still constants in the `__main__` blocks.
 
 ```bash
 # Step 1 — TFBS detection: motif scanning + footprint scoring + TSS/TFBS-peak annotation
@@ -63,11 +63,30 @@ The bundled test dataset (`data/test/`, a 10k PBMC Multiome subset restricted to
 ./run_pipeline_overnight.sh --max-cores 4   # taskset-pin everything (xgboost's nthread=-1 ignores OMP_NUM_THREADS)
 ```
 
-It also exports `PYTHONHASHSEED=0`, which keeps set-iteration-dependent gene order stable, and sets the BLAS thread counts to 1, which prevents fork deadlocks in stage 4's `multiprocessing.Pool`. Set both yourself when running a stage by hand. The full test-dataset run takes about 9 minutes, most of it in stage 3 (~5 min) and stage 4 (~3 min).
+It also exports `PYTHONHASHSEED=0` and sets the BLAS thread counts to 1, which prevents fork deadlocks in the `multiprocessing` pools of stages 3 and 4. Set the thread counts yourself when running a stage by hand. The outputs no longer depend on the hash seed (only the internal order of the base-GRN pickle's dicts and sets does). With `--max-cores 4`, stages 2–4 on the test dataset take about 1m20s: stage 2 ~3 s, stage 3 ~60 s, stage 4 ~14 s.
+
+### On the UGent VSC
+
+`hpc/run_stages.slurm` runs stages 2–4, or a subset, for one dataset from a clone of this repository, with the 2023a modules: `Single-cell-python-bundle`, `XGBoost/2.1.3-gfbf-2023a`, `pySCENIC` and `GimmeMotifs`. GimmeMotifs is only needed because stage 1's motif-mapping pickle holds gimmemotifs objects. Submit it from the clone's root:
+
+```bash
+sbatch -M doduo --cpus-per-task=N --mem=XG --time=HH:MM:SS --output=<run folder>/logs/%x_%j.out \
+       --export=ALL,GRNFORGE_CONFIG=<run folder>/config.json,STAGES="2 3 4" hpc/run_stages.slurm
+```
+
+The job unsets `OMP_PROC_BIND`, which the VSC sets. Without that, OpenMP pins the process and every forked worker to one core. Stage 3 uses every core in the allocation. With `"resume": true` in the config, stage 3 skips finished chunks, so a job that hits its walltime can be resubmitted with `STAGES="3 4"`. skiddo has no `XGBoost/2.1.3-gfbf-2023a` module (checked 10 Dec 2026); doduo and shinx do.
 
 ### Validating changes
 
-There is no automated test suite: "test dataset" means the bundled biological data, not software tests. To validate a change, run the affected stage and every stage after it on the test dataset, then inspect the outputs. The runner's `sanity_checks` block prints the number of target genes per mode, the number of genes per chunk, and the number of TFs and edges per network. Comparing that block before and after a change is the quickest regression check.
+There is no automated test suite: "test dataset" means the bundled biological data, not software tests. To validate a change, run the affected stage and every stage after it on the test dataset, then inspect the outputs. The runner's `sanity_checks` block prints:
+- the number of target genes per mode;
+- the number of genes with identical scores in two modes (should be 0, see A1);
+- the genes per chunk;
+- the TFs, edges and self-loops per network (self-loops should be 0, see A13).
+
+Comparing that block before and after a change is the quickest regression check. For a change meant to leave results unchanged (a refactor or speed-up), copy `models/`, the stage-3 pickles and the stage-4 outputs before and after the change, then deep-compare them. Pickles load as dicts/sets/DataFrames, so compare those; the CSVs can be compared byte for byte. The gzip headers carry timestamps, so the `.pkl.gz` files themselves always differ.
+
+Record each change in `CHANGELOG.md`: what changed, why, whether it changes results, and how it was checked.
 
 ## Architecture
 
@@ -105,6 +124,8 @@ Eight model modes (`predictor_omics ⇒ target_omics`), all trained in a single 
 
 Target genes are processed in chunks of 1000 (`step`), and results (importance scores, rank deviation, eval curves, predictive performance) are pickled per-chunk per-mode under `results/.../GRN_test_runs/run_1/model_<mode>/`, gzip-compressed. This chunking/pickling scheme is what stage 4 reassembles.
 
+`fitTarget` trains each target gene in a `multiprocessing.Pool`, with one worker per CPU core in the process's affinity mask (`n_workers`; `--max-cores` limits it). All modes and chunks go through the pool as one ordered stream, and each chunk's pickles are written once its last result arrives. Each worker runs single-threaded XGBoost. On CPU, XGBoost gives bit-identical models for any thread count, and results come back in gene order, so the pickles match a serial run. Only the last cross-validation fold evaluates the training set, because `xgb.train` keeps only the last fold's learning curves in `evals_result`. Features are read through `FeatureMatrix`, which slices columns of a CSC copy of the matrix and caches the clique sums. Cross-modality modes use an expression/activity pair restricted to the shared cells and aligned row by row; same-modality modes use all cells of their modality.
+
 ### 4. `scripts/GRNforge/grn_postprocessing/grn_postprocessing.py`
 Reassembles the chunked pickles per model mode, then:
 1. Recomputes `re_tg_map`/`tf_tg_map` on the loaded `base_eGRN` at multiple TSS thresholds (500k down to 2.5k) to get candidate-interaction sets per distance cutoff — used later purely as an edge filter, not to retrain models.
@@ -112,14 +133,14 @@ Reassembles the chunked pickles per model mode, then:
 3. For TF-complex ("COP") modes, splits complex scores back onto individual member TFs (`delineateComplexScores`).
 4. Builds a fixed-size, minimum-regulon-size-respecting network per model mode via `makeCustomNetwork` (greedy fill by score, backfilled to hit the edge-count target while respecting `minimum_regulon_size`).
 5. Integrates across the 8 per-mode networks into combined networks via `rankIntegration`, supporting several combination strategies (`maxrank`, `meanrank`, `minrank`, `medianrank`, `boostrank`, `sumrank`, `supportrank`, `PCA`).
-6. Scores regulon activity per cell with `pyscenic`'s `aucell`/`derive_auc_threshold`, then binarizes with `pySCENIC_binarization.binarize` (a vendored copy of the Hartigan dip-test binarization code, in `pySCENIC_binarization.py`).
+6. Scores regulon activity per cell with `pyscenic`'s `create_rankings` (once) and `aucell4r` (per network), on the expression matrix for every network, then binarizes with `pySCENIC_binarization.binarize` (a vendored copy of the Hartigan dip-test binarization code, in `pySCENIC_binarization.py`). Its hull and its 1,000 null-distribution dips per regulon are numba-compiled (`_gcm_numba`, `_dips_numba`). They use the same floating-point operations as the Python `dip_fn`, so results are bit-identical, and a change to `dip_fn` must be mirrored there. The AUC kernel is numba-compiled once in the main process before the AUCell workers fork. Otherwise each worker recompiles it on every call, which made AUCell ~10x slower.
 7. Also applies a "blacklist" of overlapping-gene-body interactions (`data/universal_files/overlapping_genes.bed`) to `act_act`/`actCOP_act` networks, since ATAC gene-activity signal from overlapping gene bodies can create spurious correlations.
 
 Outputs and side effects:
 - The 32 per-mode network pickles (`model_<mode>_<n_edges/1000>k_{regulons,interactions,binary,weighted}.pkl.gz`) and `all_interactions_to_keep_per_TSS_thresold.pkl` go to the **`results/` root**, not the run folder. Their names omit `run_name`, so two runs with the same `n_edges` overwrite each other. The misspelled `thresold` is load-bearing, because the file is read back by that name.
-- The regulon-activity CSVs (`regulon_activity_AUCell<sample>...csv`) go to `results/human_PBMC_10x_10k/GRN_test_runs/run_1/`.
-- Every run rewrites `data/universal_files/protein_coding_genes.txt`, a **tracked** file, from an unordered set. After each run it shows as modified in git with only its line order changed; don't commit that.
-- `binarize(..., method="hdt")` near the end of the script prints no progress and can run long enough to look hung. Run `ps -eLf | grep python`: busy workers are just slow, idle workers mean a fork deadlock.
+- The regulon-activity CSVs (`regulon_activity_AUCell<sample>...csv`) and the per-network thresholds (`threshold_<sample>.csv`) go to `results/human_PBMC_10x_10k/GRN_test_runs/run_1/`.
+- `data/universal_files/protein_coding_genes.txt` is a **tracked** file that the script rewrites only when its gene set changes. If it does show as modified with only its line order changed, don't commit that.
+- `binarize(..., method="hdt")` near the end of the script prints a progress bar at most every 30 s. If the bar stops moving, run `ps -eLf | grep python`: busy workers are just slow, idle workers mean a fork deadlock.
 
 Also depends on `prepareCollecTRIGoldStandard`/`intersect_pf` helpers for benchmarking inferred networks against the CollecTRI gold-standard TF-target database (used in evaluation notebooks, not in the `__main__` pipeline run).
 
@@ -142,18 +163,21 @@ Each `scripts/GRNforge/*/` subdirectory also contains a `.ipynb_checkpoints/` fo
 ## Things to know when editing
 
 - Scripts assume they are run with **cwd = repo root**; moving a script or changing its invocation directory breaks its relative-path constants and (for `modelling_v5.py`) the `from baseGRN import EnhancerGRN` import.
-- Most configuration (file paths, thresholds like `TSS_threshold_up/down`, `n_edges`, `min_reg_size`, XGBoost `params`) lives as **hardcoded constants inside `__main__` blocks**, not as CLI flags — expect to edit the script directly to change a run's parameters.
+- Parameters (thresholds like `TSS_threshold_up/down`, `n_edges`, `min_reg_size`, XGBoost `params`) live as **hardcoded constants inside `__main__` blocks**, not as CLI flags. Expect to edit the script directly to change them. Input and output paths can be set per run through `GRNFORGE_CONFIG` (see above). A new path setting has to be added to `KNOWN_KEYS` in `run_config.py`.
 - Data interchange between stages is via `pickle`/`gzip`-pickled Python dicts and pandas objects, not a schema-checked format — when changing a stage's output structure, check every downstream consumer of that pickle.
 - `EnhancerGRN`'s map-building methods have an implicit call order dependency (each depends on dicts populated by an earlier method); `create_tf_re_map` explicitly checks and errors if run out of order, but others don't.
-- `run_name` is defined separately in stage 3 (`'run_1/'`) and stage 4 (`'run_1'`), and the two must be changed together.
-- `baseGRN.py` writes `models/baseGRN_500k.pickle` without creating `models/`, so on a fresh clone stage 2 fails at the very end. Create the directory first; the runner's preflight does.
-- Several functions read module-level globals that are only set in `__main__`, not their own arguments: `getTargetAndPredictorExpression` uses `target`, `load_TF_list` uses `Lovering_TF_list`. Calling them from a notebook or another module silently uses stale or missing values.
+- `run_name` defaults to `'run_1'` in stages 3 and 4. Set it through the config's `run_name` (one value for both) rather than in the scripts, where it is defined separately and the two would have to be changed together.
+- The base-GRN pickle refers to its class as `__main__.EnhancerGRN`, because stage 2 runs `baseGRN.py` as a script. It only unpickles where `EnhancerGRN` is importable from `__main__`, which is why stages 3 and 4 do `from baseGRN import EnhancerGRN`. Under `python -m cProfile` it fails; profile through `runpy.run_path(script, run_name='__main__')` instead.
+- `modelling_v5.py` starts its worker pool before training any model, so the workers never inherit an OpenMP thread pool the parent has used. Keep it that way when editing.
 
 ## Known correctness bugs
 
-`debugging.md` (repo root) catalogues the known defects with line references and proposed fixes. Each is labelled A (silently wrong results), B (crash risk), C (stage 4 stall), D (output layout), E (performance) or F (minor), and the file ends with a suggested fix order. Read it before changing stages 2–4 or interpreting their output. Unfixed at the time of writing, all with real effects on results:
+`debugging.md` (repo root) catalogues the known defects with line references and proposed fixes. Each is labelled A (silently wrong results), B (crash risk), C (stage 4 stall), D (output layout), E (performance) or F (minor). Its "Status" section (10 Dec 2026) lists what has been fixed and how; the item descriptions below it, and their line references, describe the code before the fixes. Read it before changing stages 2–4 or interpreting their output.
 
-- **A1:** In `modelling_v5.py`, the four `TG_models_exp_exp_*` result dicts are created once, before the `for model_mode` loop, and are never reset. Every mode's pickles therefore include earlier modes' results, which also makes the order of `model_modes` matter. The runner's sanity check shows this as identical target-gene sets across modes.
-- **A2:** `getTargetAndPredictorExpression` calls `.remove()` on `base_eGRN.tg_tf_map[...]` directly, not on a copy, which changes the base GRN for every later mode.
-- **A3:** In `baseGRN.create_tf_re_map`, the line `set.union(...)` throws away its result and the first assignment shares the set object. Each TF therefore keeps only the REs of the first motif seen. Fixing this changes the base GRN, so stages 3–4 must be re-run.
-- **A4:** `chunk_end = i + step - 1` combined with exclusive slicing drops one gene per chunk.
+Still open, because they need a decision rather than a code fix:
+- **A10:** every network, including the gene-activity ones, is scored with AUCell on the expression matrix.
+- **A9 (second half):** `normalizeForModelPerformance` gives the worst model of each mode weight 0.
+- **A11:** `min_target_sum` in `modelling_v5.py` is `None` (no filter); the old `sum(y) < 500` check never skipped anything.
+- **A13:** `clique_member_rule` is `'any'`; `'all'` is the stricter alternative.
+
+Networks made before 10 Dec 2026, including Thu's 7 Dec PBMC run, come from the old code. The fixes, mainly A3, change them substantially.

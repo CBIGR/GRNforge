@@ -252,12 +252,15 @@ class EnhancerGRN:
 
 if __name__ == "__main__" : 
 
-    # different pathes 
-    tf_motif_mapping_file = 'results/human_PBMC_10x_10k/gimmemotifs_mapping_file.pickle'
-    peak_footprint_file   = 'results/human_PBMC_10x_10k/PBMC10k_peaks_footprints.csv'
-    TSS_annotated_peaks   = 'results/human_PBMC_10x_10k/TSS_annotated_peaks.bed'
-    TFBS_peak_anntoation  = 'results/human_PBMC_10x_10k/TFBS_to_peak.bed'
-    Lovering_TF_list      = 'data/universal_files/Lovering_TF_16_12_22.txt'
+    # different pathes (defaults: the bundled test dataset; GRNFORGE_CONFIG can override them, see run_config.py)
+    from run_config import load_run_config
+    config = load_run_config()
+    tf_motif_mapping_file = config.get('tf_motif_mapping_file', 'results/human_PBMC_10x_10k/gimmemotifs_mapping_file.pickle')
+    peak_footprint_file   = config.get('peak_footprint_file', 'results/human_PBMC_10x_10k/PBMC10k_peaks_footprints.csv')
+    TSS_annotated_peaks   = config.get('TSS_annotated_peaks', 'results/human_PBMC_10x_10k/TSS_annotated_peaks.bed')
+    TFBS_peak_anntoation  = config.get('TFBS_peak_annotation', 'results/human_PBMC_10x_10k/TFBS_to_peak.bed')
+    Lovering_TF_list      = config.get('TF_list', 'data/universal_files/Lovering_TF_16_12_22.txt')
+    base_grn_path         = config.get('base_grn', 'models/baseGRN_500k.pickle')
 
     # initalize object
     print("***************** baseGRN *********************")
@@ -291,7 +294,7 @@ if __name__ == "__main__" :
     # first delete the variable that causes problems with reloading since it needs CellOracle:
     base_eGRN.TF_motif_data = None
     # export the pickle
-    os.makedirs('models', exist_ok=True)
-    with open('models/baseGRN_500k.pickle', 'wb') as handle:
+    os.makedirs(os.path.dirname(base_grn_path) or '.', exist_ok=True)
+    with open(base_grn_path, 'wb') as handle:
         pickle.dump(base_eGRN, handle, protocol=pickle.HIGHEST_PROTOCOL)
     print("Model saved!")

@@ -4,11 +4,78 @@ Findings from a static read of the four pipeline scripts (`filter_peak_and_find_
 `baseGRN.py`, `modelling_v5.py`, `grn_postprocessing.py`) plus the vendored
 `pySCENIC_binarization.py`.
 
-Everything below was found by reading code, not by running it. Items marked **[verify]**
-depend on data properties I could not check without an environment. Line references are to
-the current `main` (3426ab5).
+Everything below was found by reading code, not by running it, except **A13**, **A14** and
+section **G**, which were checked against a real full-PBMC run (Thu's, 7 Dec 2026). Items marked
+**[verify]** depend on data properties I could not check without an environment. Line
+references are to the current `main` (3426ab5).
 
 Ordered by how badly they affect results, not by how hard they are to fix.
+
+---
+
+## Status (10 Dec 2026)
+
+Most items below are now fixed in the scripts. The sections after this one keep the original
+description, and their line references point to the code **before** the fixes (3426ab5).
+Each fix was checked by running stages 2-4 on the bundled test dataset; the speed-ups were
+checked separately to give bit-identical output (see the end of this section).
+
+| item | fix |
+|---|---|
+| A1 | The four result dicts are re-created for every chunk, so each pickle holds only its own mode and chunk. |
+| A2, B6 | `getTargetAndPredictorExpression` works on a copy of the candidate set and uses its `targets` argument. |
+| A3 | `create_tf_re_map` copies the set on first insert and `update()`s it afterwards, for `tf_re_map` and `re_tf_map`. |
+| A4 | Chunks are sliced to `chunk_end + 1`. |
+| A5 | Overlapping genes, singlets and clique members are sorted. `rankIntegration` iterates interactions in sorted order, and `makePandasNetwork` sorts its target genes. Checked: runs with `PYTHONHASHSEED` 0 and 123 give identical outputs, apart from the internal order of the base-GRN pickle's dicts and sets. |
+| A6 | `normalizeImportanceScores` and `normalizeForModelPerformance` return new dicts. COP models chain the normalised scores into `delineateComplexScores` explicitly (same values as before). |
+| A7 | Writes to `TF`, not `i`. |
+| A8 | `act_act`/`actCOP_act` use `filter_int_TSS - blacklist`; the other models keep the plain TSS filter. |
+| A9 | `normalizeForModelPerformance` uses its `score_type` argument, now defaulting to 2 (held-out MAE). Stage 3 stores the real standard deviations. The `1 - ratio/max_ratio` formula, which gives the worst model weight 0, is unchanged. |
+| A11 | Replaced by an explicit `min_target_sum` setting, default `None` (no filter, which is what the pipeline effectively did). Setting 500 would skip 15 of the 100 expression targets in the test data. |
+| A12 | Cross-modality modes use one expression/activity pair restricted to the shared cells and aligned row by row (asserted), built once. Same-modality modes use all cells of their modality, as the per-mode PBS scripts did. Before, `act_act` and `actCOP_act` ran on the shrunken shared-cell subset because the objects were overwritten in the loop. |
+| A13 | Per target, a clique is used only if it does not contain the target and at least one member is a candidate regulator (`clique_member_rule='any'`; `'all'` is available). Candidate regulators not covered by a clique feature become single-TF features, so none is dropped. `makeCustomNetwork` also drops `TF == TG` edges. |
+| A14 | The PCA integration logs PC1's explained variance and its correlation with the mean score. Below \|r\| 0.5 (`pca_min_abs_corr`) it warns and falls back to `meanrank`. On the test data both `PCA_1` (r = 0.02) and `PCA_2` (r = -0.08) fall back. |
+| B1 | `baseGRN.py` creates `models/`. |
+| B2 | `np.msort(x)` replaced by the identical `np.sort(x, axis=0)`. |
+| B3 | An empty filtered network returns an empty network with a warning instead of an `IndexError`. |
+| B4, B5, B7 | `verbose` uses the right variable; `cleanup()` uses no globals; a NaN TSS fails the distance filter. |
+| C | The dip test gives bit-identical results, much faster: `np.unique` instead of `Counter`, and the hull and the 1,000 null-distribution dips per regulon are numba-compiled. On the test data binarisation takes 2 s of CPU (22 s with only the hull compiled). The AUC matrix goes to each worker once, and a progress bar shows. |
+| D2 | One threshold file per network: `threshold_<network>.csv`. |
+| D3 | `protein_coding_genes.txt` is rewritten only when its gene set changes. |
+| D6 | `except Exception as e`, printing `repr(e)`. |
+| F | `load_TF_list` uses its `path`. `rankIntegration` takes the top-n edges by score, ties broken by interaction name, instead of dropping every edge tied at the cut-off. |
+
+Still open, because they need a decision rather than a code fix:
+
+- **A9, second half:** the worst model of each mode still gets weight 0.
+- **A10:** every network, including the gene-activity ones, is still scored on the expression matrix. The unused dense `ac_matrix` was removed; it would need to come back if activity networks are to be scored on activity.
+- **A11:** whether to enable a minimum target signal, and at what value for log-normalised data.
+- **A13:** `any` vs `all` clique members as candidates.
+- **D1, D4, D5:** the output layout is unchanged, since other code (the benchmark) reads these paths.
+- **B8, E (stage 1):** stage 1 was not changed.
+
+Effect on the test dataset: the per-mode networks grow from 150-200 to 430-460 edges, mostly
+through A3, and share 33-44% of their edges with the old ones. The networks of Thu's
+7 Dec PBMC run were made with the old code.
+
+**Speed-ups, without changing output.** Stages 2-4 on the test dataset with 4 cores went from
+6m22s to 1m20s: stage 3 from 4m13s to 1m01s, stage 4 from 1m57s to 14s. Before and after each round
+of speed-ups (but after the fixes), every output of stages 2-4 was saved, and the two sets were compared.
+All were equal: pickles deep-compared, including dict and set order and float bits, and CSV and TSV
+files byte for byte. Stage 3 scales with the number of cores, so the gain is larger on a full node.
+[CHANGELOG.md](CHANGELOG.md) lists every change, with its reason and how it was checked.
+
+- Stage 2/4: the `iterrows()` loops in `create_tfbs_re_map` and `create_re_tg_map` are column-wise (~25x faster).
+- Stage 3: target genes are trained in a process pool with single-threaded XGBoost. XGBoost's CPU training gave
+  bit-identical models for nthread = 1, 3 and all cores, over 362 models. Feature columns are read from a CSC
+  matrix instead of an AnnData view per call, and clique sums are computed once per matrix.
+- Stage 3: the training-set learning curve is computed only in the last cross-validation fold, the only one
+  whose curves `xgb.train` keeps (~14% less training time). All modes and chunks go through the pool as one
+  stream, so workers do not wait at each chunk's end.
+- Stage 4: AUCell ranks the expression matrix once and compiles its numba kernel once, before forking. Before,
+  each of the 4 workers recompiled it on every call, which took ~10x longer than the scoring. Unused inputs
+  (eval and rank-deviation pickles, the dense activity matrix) are no longer loaded.
+- Binarisation: see C above.
 
 ---
 
@@ -42,6 +109,12 @@ re-assign `= {}` at the top of each mode iteration).
 
 **Impact:** invalidates every per-mode network and every integrated network. This is the one
 to fix first.
+
+The same holds between chunks of one mode: each chunk's pickle also contains every earlier
+chunk processed by the same process (observed, see G: chunk `1000_1999` holds 1,977 targets).
+Within one mode that only wastes disk and time, because stage 4's merge overwrites the
+duplicates with identical values. Running each mode as its own process, as Thu's PBMC run did,
+avoids the cross-mode contamination.
 
 ### A2. Stage 3 mutates the shared `base_eGRN` in place
 
@@ -260,6 +333,56 @@ the two `.h5ad` files store cells in different orders, row *i* of X and row *i* 
 ```python
 assert list(expression_adata_i.obs_names) == list(geneactivity_adata_i.obs_names)
 ```
+
+### A13. COP modes put the target's own signal among its predictors **[observed]**
+
+In `getTargetAndPredictorExpressionWithCliques`
+([modelling_v5.py:276-301](scripts/GRNforge/grn_prediction/modelling_v5.py#L276-L301)), the
+target is removed from `potential_regulators` (line 279), but `potential_regulators` is only
+used to pick the singlets (line 283). The clique features are built from **every** clique in
+`cliques` (lines 292-301). The list is neither limited to cliques among the target's candidate
+regulators nor stripped of cliques that contain the target itself. Two consequences:
+
+1. **Target leakage.** When the target is a TF that belongs to a clique, that clique's feature
+   is a sum that includes the target's own column. In the same-modality modes (`expCOP_exp`,
+   `actCOP_act`) that column *is* `y`, so XGBoost partly predicts `y` from itself.
+   `delineateComplexScores` then passes the clique's score to every member, the target
+   included. That is how TF→same-TF self-loops reach the final networks. The non-COP modes have
+   none, because there the target is removed.
+2. **The base GRN does not restrict clique predictors.** Every target gets the same clique
+   features (median 70-135 per target in the PBMC run), whatever `tg_tf_map` says. Stage 4's
+   TSS filter removes the implausible edges afterwards, but during training those features
+   still compete for importance with the plausible ones. **[verify]** whether this was
+   intended.
+
+Observed in the stage-3 scores of the two complete COP modes of the 7 Dec 2026 PBMC run:
+
+| mode | targets in a clique with themselves | that clique is the top feature | median importance share: own clique vs best other feature |
+|---|---|---|---|
+| `actCOP_act` | 382 of 12,550 | 266 (70%) | 0.27 vs 0.07 |
+| `actCOP_exp` | 217 of 12,703 | 12 (6%) | 0.02 vs 0.08 |
+
+The same-modality mode is strongly affected. In the cross-modality mode the target's own
+accessibility predicts its expression only weakly. The final networks of that run have
+28 / 35 / 5 / 7 self-loops in `expCOP_exp` / `actCOP_act` / `expCOP_act` / `actCOP_exp`, and
+none in the four non-COP modes. The two most affected modes, `expCOP_exp` and `actCOP_act`,
+feed both the `_1` and the `_2` integrated networks.
+
+**Fix:** per target, keep only the cliques that do not contain the target and whose members are
+candidate regulators. Whether *any* member or *all* members must be candidates is a design
+choice. As a safety net, drop `TF == TG` edges in `makeCustomNetwork`.
+
+### A14. PCA integration does not check that PC1 reflects the consensus **[observed]**
+
+The `PCA` mode of `rankIntegration`
+([grn_postprocessing.py:582-587](scripts/GRNforge/grn_postprocessing/grn_postprocessing.py#L582-L587))
+correlates PC1 with the mean score across modes and only uses that correlation to fix the sign.
+It never checks how large the correlation is. In the 7 Dec 2026 PBMC run, the correlation was
+0.87 for `PCA_1` but −0.09 for `PCA_2` (flipped to +0.09). So `PCA_2` ranks edges by a
+component almost unrelated to the cross-mode consensus, and nothing warns about it.
+
+**Fix:** log PC1's explained variance and the correlation. Warn, or fall back to `meanrank`,
+below a threshold such as |r| < 0.5.
 
 ---
 
@@ -591,11 +714,32 @@ writes a full-looking pickle — containing the previous mode's results. At mini
 
 ---
 
+## G. Checked against real output (2026-12-09)
+
+Source: Thu's full-PBMC run. She ran stage 4 on 7 Dec 2026, on her own machine, with her own
+copy of the code (version unknown; the log is `grn_postprocessing_optimized_run.log`). The
+outputs are on the VSC under `26BVM-Thu_GRNforge/results/PBMC/GRNforge/new/`, mirrored
+(git-ignored) at `results/PBMC/GRNforge/new/`; `results/PBMC/GRNforge/README.md` describes
+them. Stage 4 is complete. Stage 3 is complete only for `actCOP_act` and `actCOP_exp`.
+
+| item | in that output? | evidence |
+|---|---|---|
+| A1, across modes | not seen | Target counts are not cumulative: `actCOP_exp`, which runs first, has 12,703 targets; `actCOP_act` has 12,550. The modes share few edges (Jaccard 0.03-0.16). They evidently ran as separate processes |
+| A1, across chunks | yes | Each chunk pickle holds every earlier chunk (chunk `1000_1999`: 1,977 targets). Harmless after the merge |
+| A4 | not checkable | Chunks hold fewer than 1,000 targets anyway, because the predictor-count filter skips genes |
+| A8 | consistent | `exp_exp`, processed before `act_act`, has 6 blacklisted edges; every later mode has 0 |
+| A13 | yes | See A13 |
+| A14 | yes | `PCA_2`: r = −0.09 |
+| D2 | yes | `threshold.csv` holds only `PCA_2`'s 219 regulons |
+| F, `rankIntegration` ties | yes | `supportrank_2` has 19,459 edges instead of 20,000 |
+
+---
+
 ## Suggested order of work
 
 1. **A1** (reset the stage-3 dicts) — nothing downstream is meaningful until this is fixed.
 2. **A3** (`create_tf_re_map` union) — rebuilds the base GRN, so it invalidates stages 3-4.
-3. **A2**, **A4**, **A5** — cheap, and they change which genes/predictors are modelled.
+3. **A2**, **A4**, **A5**, **A13** — cheap, and they change which genes/predictors are modelled.
 4. Re-run the pipeline end to end, then revisit **A6-A9** with real output to compare against.
 5. **B1**, **B2**, **B8** are environment/plumbing and are handled by
    `run_pipeline_overnight.sh`.

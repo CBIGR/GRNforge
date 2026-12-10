@@ -453,6 +453,15 @@ def fitTarget(model_mode, target_gene, run_inputs):
             (model.data_mean, model.train_mae, model.test_mae, model.test_mae_std, model.train_mae_std))
 
 
+def _save_chunk_pickle(obj, path):
+    """Write a gzip-compressed pickle atomically: to a temporary file that is renamed once complete, so a job killed
+    while writing (e.g. at its walltime) leaves no truncated file under the final name."""
+    tmp = path + '.part'
+    with open(tmp, 'wb') as raw, gzip.GzipFile(filename=path, mode='wb', fileobj=raw) as file:
+        pickle.dump(obj, file)
+    os.replace(tmp, path)
+
+
 def _fit_target_task(task):
     """Pool task: run fitTarget with its printed output captured, so the log stays in gene order."""
     model_mode, target_gene = task
@@ -465,7 +474,9 @@ def _fit_target_task(task):
 if __name__ == '__main__':
     # This is the main function. Following it will execute step-by-step all necessary steps to make an GRN XGBoost model.
     # directory 
-    # change the path if you want to input other data
+    # change the path if you want to input other data (or set GRNFORGE_CONFIG, see run_config.py)
+    from run_config import load_run_config
+    config = load_run_config()
     model_folder = 'models/'
     data_folder        = 'data/test/'
     geneactivity_adata_path = 'PBMC10k_gene_activity_matrix_testing.h5ad'
@@ -473,11 +484,18 @@ if __name__ == '__main__':
     baseGRN_path = 'baseGRN_500k.pickle'
     clique_path = 'TF_PPI_filtered_cliques.pkl'
 
+    base_grn_path     = config.get('base_grn', model_folder + baseGRN_path)
+    expression_path   = config.get('expression_h5ad', data_folder + expression_adata_path)
+    geneactivity_path = config.get('geneactivity_h5ad', data_folder + geneactivity_adata_path)
+    cliques_path      = config.get('cliques', data_folder + clique_path)
+
     # Define the path where the resutls shoudl be saved
-    base_result_path = 'results/human_PBMC_10x_10k/GRN_test_runs/'
+    base_result_path = os.path.join(config.get('stage3_results', 'results/human_PBMC_10x_10k/GRN_test_runs/'), '')
     
     # Define a unique run name, so that different settings will not overwrite each other
-    run_name         = 'run_1/'
+    run_name         = config.get('run_name', 'run_1') + '/'
+    # resume=True skips chunks whose output is complete, so an interrupted run can be continued by re-running it
+    resume           = bool(config.get('resume', False))
 
         # Set all parameters for the XGBoost regression    
     
@@ -503,12 +521,12 @@ if __name__ == '__main__':
     }
     
     # import the base_eGRN as pickle
-    with open(model_folder + baseGRN_path, 'rb') as handle:
+    with open(base_grn_path, 'rb') as handle:
         base_eGRN = pickle.load(handle)
 
     # import the expression data
-    expression_adata   = ad.read_h5ad(data_folder + expression_adata_path)
-    geneactivity_adata = ad.read_h5ad(data_folder + geneactivity_adata_path)
+    expression_adata   = ad.read_h5ad(expression_path)
+    geneactivity_adata = ad.read_h5ad(geneactivity_path)
 
     # Filter only for genes found in both modalities
     # (sorted: a set's order depends on the per-process hash seed, and the gene order sets the feature column order)
@@ -542,7 +560,7 @@ if __name__ == '__main__':
         n_workers = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
 
     # import the cliques (putative TF-TF cooperation complexes)
-    with gzip.open(data_folder + clique_path, "rb") as file:
+    with gzip.open(cliques_path, "rb") as file:
         cliques = pickle.load(file)
 
     run_inputs = {
@@ -567,6 +585,13 @@ if __name__ == '__main__':
 
     # (model mode, first gene, last gene) per chunk; chunk_end is inclusive, as in the pickle file names
     chunks = [(model_mode, i, min(i + step - 1, n_gt - 1)) for model_mode in model_modes for i in range(0, n_gt, step)]
+    chunk_prefix = lambda model_mode, chunk_start, chunk_end: (base_result_path+run_name+'/model_'+model_mode+'/model_'
+                                                               +str(chunk_start)+'_'+str(chunk_end)+'_')
+    if resume:
+        # a chunk is complete when its last file, the predictive performance, exists (files are written atomically)
+        n_chunks = len(chunks)
+        chunks = [c for c in chunks if not os.path.exists(chunk_prefix(*c) + 'predictive_performance.pkl')]
+        print(f"resume: {n_chunks - len(chunks)} of {n_chunks} chunks already complete, {len(chunks)} to run")
     # All chunks of all modes go through the pool as one stream, so workers do not wait at the end of each chunk.
     # Results come back in task order, so every chunk's dictionaries are filled in the same order as a serial run.
     results = run_tasks([(model_mode, target_gene) for model_mode, chunk_start, chunk_end in chunks
@@ -601,19 +626,13 @@ if __name__ == '__main__':
         # print(TG_models_exp_exp_scores)
         # print(base_result_path+run_name+'/model_'+model_mode+'/')
 
-        # Save the results to pickle files        
-        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'scores.pkl'
-        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-            pickle.dump(TG_models_exp_exp_scores, file)
-        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'scores_rank_deviation.pkl'
-        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-            pickle.dump(TG_models_exp_exp_scores_rank_deviation, file)
-        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'evals.pkl'
-        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-            pickle.dump(TG_models_exp_exp_evals, file)    
-        path_to_save = base_result_path+run_name+'/model_'+model_mode+'/model_'+str(chunk_start)+'_'+str(chunk_end)+'_'+'predictive_performance.pkl'
-        with gzip.open(path_to_save, "wb") as file:  # 'wb' means write in binary mode
-            pickle.dump(TG_models_exp_exp_pred_performance, file)
+        # Save the results to pickle files (gzip-compressed, each written atomically; predictive performance last,
+        # since resume treats a chunk as complete once that file exists)
+        prefix = chunk_prefix(model_mode, chunk_start, chunk_end)
+        _save_chunk_pickle(TG_models_exp_exp_scores,                prefix + 'scores.pkl')
+        _save_chunk_pickle(TG_models_exp_exp_scores_rank_deviation, prefix + 'scores_rank_deviation.pkl')
+        _save_chunk_pickle(TG_models_exp_exp_evals,                 prefix + 'evals.pkl')
+        _save_chunk_pickle(TG_models_exp_exp_pred_performance,      prefix + 'predictive_performance.pkl')
 
     if pool is not None:
         pool.close()
